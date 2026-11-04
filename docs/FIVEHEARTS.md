@@ -543,6 +543,50 @@ viewport 与 attachment 脱钩 → 画面裁切。且 `glTexStorage2D` 不可变
   「某个贴图里烧的字」或「引擎/原生层画的」。下一步用 `ui_hide_seq.txt`
   （每 4 秒关一个节点）+ `scripts/fivehearts/wmseq.sh`（逐秒抓帧）二分，
   找到水印消失的那一帧就能定位到具体节点/贴图。
+- **结论（2026-11-04）**：是 Unity 引擎的**试用版水印**，不是本作 UI。
+  `libunity.so` 里有 `isTrial` / `isNoWatermarkBuild` 两个属性名，水印由原生层
+  在每帧最后画到 framebuffer 上，所以任何 UGUI 都盖不住、也查不到。
+  本机 `C:\ProgramData\Unity\Unity_lic.ulf` 是过期型 serial（StopDate 次日），
+  属试用/临时许可。**换成正版许可（Personal 免费版就没有角标水印，只有启动
+  splash）重新打包即可**；改引擎或遮罩都属于绕过许可，不做。
+
+### 9.4 剧情视频取景与 UDP 远程输入（2026-11-04）
+
+**取景**：`StoryVideoFit`（`Assets/FiveHearts/Scripts/UI/`）统一了三条路径
+（节点开始 / 双缓冲交叉淡入 / 相册回放）。默认铺满 4:3 屏幕：
+
+- 16:9 视频 → `h=1440, w=1440*16/9=2560`，左右各裁 137px（源宽 1280 的 10.7%）
+- 回退：`conf/story_letterbox.on` → 回到原来的 1920x1080 盒子（上下黑边）
+- 与逻辑无关：推进靠 SEQ/计时/按钮，`RawImage.raycastTarget=false`，
+  点击走全屏 `ClickCatcher`，光标是屏幕空间
+- 注意 `VideoPlaybackManager.FitAspect` 的 `cover` 参数语义与名字相反，
+  新代码不要再传它
+
+**UDP 远程输入**（容器里没有真手柄，用它驱动光标/按钮/触摸）：
+`BD_INPUT_UDP=<port>` 打开，每行一条报文，走的都是真手柄/真触摸同一条管线。
+
+```
+axis leftx 1.0 | axis 0 -32768     # 摇杆轴（名字或 SDL 轴号）
+btn a down | btn a up | tap a 120  # 按键
+touch down 320 240 | touch move … | touch up
+mark 任意备注                       # 在 log.txt 里打点
+```
+
+容器内发送：`echo "btn dpright down" > /dev/udp/127.0.0.1/9909`。
+脚本 `scripts/fivehearts/udpdrive.sh`（D-pad → 吸附 → A → 触摸拖拽）。
+
+实测（容器，`[PadSnap]`）：
+
+```
+[PadSnap] dir=(1.00,0.00) → (619,457) score=604   # 右 → 设置按钮
+[PadSnap] dir=(-1.00,0.00) → (56,64)  score=1091  # 左 → 左下按钮
+[PadSnap] dir=(1.00,0.00) → (468,51)  score=120
+```
+
+D-pad 走 KEYCODE_DPAD_*（Unity 映射成方向键）→ `GamepadInput.Move` 可读；
+摇杆轴（AXIS_X/Y）在无 SDL 手柄的容器里 Unity 读不到（`SDL_NumJoysticks=0`，
+`getMotionRange` 缺项），掌机上有真手柄才走这条，A/B 时注意区分。
+
 
 **诊断探针**（`Assets/FiveHearts/Scripts/Debug/UiDumpProbe.cs`，
 `persistentDataPath` 下建文件即可，默认全部关闭）：
