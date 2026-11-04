@@ -492,3 +492,59 @@ viewport 与 attachment 脱钩 → 画面裁切。且 `glTexStorage2D` 不可变
 `probe_uaddr.py`（把主线程 futex uaddr 映射到哪个 codec）、`probe_wait.py`
 （等待片段长度分布）、`gpuprobe.sh`（GPU 频率/温度，排除 GPU 瓶颈）、
 `relaunch2.sh`（带 `BD_ENV` 重启，用于改环境变量做 A/B）。
+
+---
+
+## 9. 剧情视频「播完又从头播一遍」与手柄交互修正（2026-11）
+
+### 9.1 根因：EOS 送到了，但 Unity 不触发 `loopPointReached`
+
+| 证据（掌机 log + diag_trace） | 结论 |
+|---|---|
+| `codec video/avc queueInputBuffer EOS` + `handed output EOS to guest` 都在 | guest 送了 EOS，我们也还了 EOS |
+| 片尾 `frame=870/873 time=29.00/29.10` 后 `frame/time` 不再前进 | Unity 收不到结束事件，只能等超时 |
+| `[VideoTrace] 播放停滞 6.0s，重启播放一次 frame=222` | 我们自己的看门狗把片尾误判成卡死 → `frame=0; Play()` |
+
+`AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM` 已经带在输出 buffer 上（已加日志确认），
+但 Unity 2022 的 Android 视频后端在这个适配层上依然不发 `loopPointReached`，
+所以旧看门狗是唯一收尾路径：先等 6 秒、再**从头重播一次**、第二次才真收尾。
+
+**修复（游戏侧 `VideoPlaybackManager`）**：
+
+- 新增片尾判定：非循环视频 `time >= length - 0.25` 立即 `FinishChannel()`，
+  不再等 6 秒也不重播（日志 `[VideoTrace] 到片尾收尾 …`）。
+- 卡死兜底保留，`atEnd` 从 `frame >= fc-2` 放宽到 `frame >= fc-3` 或
+  `time >= length-1.5`，避免片尾被误判成停滞。
+- 实测（容器 + 掌机）：`1_01_0_0` 于 28.87/29.10 收尾、`1_02_0_0` 于 7.27/7.50
+  收尾，均无重播。
+
+### 9.2 手柄交互
+
+| 问题 | 改动 |
+|---|---|
+| D-pad 只能自由移动，无法对准按钮 | `GamepadInputModule.SnapToDirection()`：方向键**边沿**时把指针吸到该方向最近的 `Selectable` 中心（排除全屏透明点击区），按住仍可自由拖动 |
+| 开场 INTRO 只有 B 能跳过 | `GameBootstrap.Update` 里 `GamepadInput.ConfirmDown` + INTRO 仍是前台界面 → 走同一条 escape 路径（A 也能跳） |
+| 剧情里按 A：按下时 UI 消失、松开又出现 | `UIStoryScreen.ToggleInterface()` 250 ms 去抖（一次 A 在真机会触发两次翻转） |
+| 右下角 `trial version` 水印 | 未定位完成，见 9.3 |
+
+### 9.3 水印排查进度
+
+- 不是字符串：整个 port 目录、`libil2cpp.so`、`global-metadata.dat` 里都没有
+  `trial version` 字面量。
+- 不是视频像素：把 `LobbyBgRT` 和 `LodingImage` 关掉后截图，水印仍在
+  （容器实测，`ui_hide_video_at` 探针）。
+- 不是 UGUI：`ui_dump_all_on` 把全部 `Text/TMP/Image/RawImage/SpriteRenderer/
+  MeshRenderer` 都打了一遍，最靠下元素的中心 y=18（`deco_6`），没有水印对象。
+  再把 5 个 Canvas（`TopCanvas/PopupCanvas/FrontCanvas/UICanvas/Canvas`）的整棵
+  节点树连组件类型一起 dump（1792 行），没有名字或类型带 trial/version 的节点。
+- 也不是底部那几条 deco：`ui_hide_nodes.txt` 关掉 `Fixed/Edge/Bottom`、
+  `Deco/Deco_6`、`Deco/Deco_2` 后截图，水印照旧（容器实测）。
+- 现状：字面量、视频像素、UGUI 节点、底部 deco 都已排除；剩下的可能只有
+  「某个贴图里烧的字」或「引擎/原生层画的」。下一步用 `ui_hide_seq.txt`
+  （每 4 秒关一个节点）+ `scripts/fivehearts/wmseq.sh`（逐秒抓帧）二分，
+  找到水印消失的那一帧就能定位到具体节点/贴图。
+
+**诊断探针**（`Assets/FiveHearts/Scripts/Debug/UiDumpProbe.cs`，
+`persistentDataPath` 下建文件即可，默认全部关闭）：
+`ui_dump_on`（右下角元素 dump）、`ui_dump_all_on`（全部元素）、
+`ui_hide_video_at`（内容为秒数，到点关视频层）、`ui_hide_all_at`（到点关全部 Canvas）。
