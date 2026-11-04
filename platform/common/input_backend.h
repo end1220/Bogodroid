@@ -66,6 +66,9 @@ public:
     bool injectTouch(int pointerId, float x, float y,
                      float designWidth, float designHeight,
                      bool down, const char* source);
+    // Move the pointer without pressing (ACTION_HOVER_MOVE). Backs the
+    // il2cpp ui-hover automation path (bd_input_inject_mouse action 7).
+    bool injectHover(float x, float y, float designWidth, float designHeight);
 
     // Utilities
     static int toAndroidKeycode(SDL_Scancode sdl_scancode);

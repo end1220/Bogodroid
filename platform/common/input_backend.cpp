@@ -17,6 +17,11 @@
 #include <atomic>
 #include "input_observer.h"
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <sstream>
 
 #include "toml++/toml.hpp"
 #include <cstdlib>
@@ -944,6 +949,139 @@ void InputBackend::runEventLoop()
             delivered_controller_keys.erase(button);
     };
 
+    // ---- UDP remote input (BD_INPUT_UDP=<port>) --------------------------
+    // Text protocol, one command per datagram, so a harness can drive the
+    // virtual cursor (axis), buttons (btn/tap) and the touch pointer (touch)
+    // at runtime instead of pre-scheduling BD_PAD_REPLAY. Inert unless the
+    // variable is set. Every command goes through the same path a physical pad
+    // or a touchscreen would take.
+    //   axis leftx 1.0        axis 0 -32768        (name or SDL axis index)
+    //   btn a down | btn a up | tap a [ms]
+    //   touch down 320 240 | touch move 400 240 | touch up
+    int udp_fd = -1;
+    if (const char* spec = std::getenv("BD_INPUT_UDP")) {
+        int port = std::atoi(spec);
+        if (port > 0 && port < 65536) {
+            udp_fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+            if (udp_fd >= 0) {
+                int one = 1;
+                ::setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_ANY);
+                addr.sin_port = htons((uint16_t)port);
+                if (::bind(udp_fd, (sockaddr*)&addr, sizeof(addr)) == 0) {
+                    int flags = ::fcntl(udp_fd, F_GETFL, 0);
+                    ::fcntl(udp_fd, F_SETFL, flags | O_NONBLOCK);
+                    BD_LOG("UDP", "input channel listening on :%d", port);
+                } else {
+                    BD_LOG("UDP", "bind failed on :%d", port);
+                    ::close(udp_fd);
+                    udp_fd = -1;
+                }
+            }
+        }
+    }
+
+    struct PendingUdpTap { Uint32 at; int button; };
+    std::vector<PendingUdpTap> udp_taps;
+    float udp_touch_x = 0.0f, udp_touch_y = 0.0f;
+    bool udp_touch_active = false;
+
+    auto udpTick = [&]() {
+        if (udp_fd >= 0) {
+            char buf[512];
+            for (;;) {
+                sockaddr_in from{};
+                socklen_t flen = sizeof(from);
+                ssize_t n = ::recvfrom(udp_fd, buf, sizeof(buf) - 1, 0,
+                                       (sockaddr*)&from, &flen);
+                if (n <= 0) break;
+                buf[n] = 0;
+                std::string line(buf);
+                while (!line.empty() && (line.back() == '\n' || line.back() == '\r' ||
+                                         line.back() == ' '))
+                    line.pop_back();
+                if (line.empty()) continue;
+                std::istringstream iss(line);
+                std::string cmd;
+                iss >> cmd;
+                if (cmd == "axis") {
+                    std::string name;
+                    double value = 0.0;
+                    iss >> name >> value;
+                    SDL_GameControllerAxis a = SDL_GameControllerGetAxisFromString(name.c_str());
+                    if (a == SDL_CONTROLLER_AXIS_INVALID)
+                        a = (SDL_GameControllerAxis)std::atoi(name.c_str());
+                    if (a == SDL_CONTROLLER_AXIS_INVALID) {
+                        BD_LOG("UDP", "axis: unknown '%s'", name.c_str());
+                        continue;
+                    }
+                    if (value >= -1.0 && value <= 1.0 && value != 0.0)
+                        value *= 32767.0;
+                    if (value > 32767.0) value = 32767.0;
+                    if (value < -32768.0) value = -32768.0;
+                    Sint16 raw = (Sint16)std::lround(value);
+                    BD_LOG("UDP", "axis %s=%d", name.c_str(), (int)raw);
+                    bd_input_observer_note_axis((int)a, raw);
+                    if (!controller_input_captured)
+                        dispatchControllerAxisMotion((int)a, raw);
+                } else if (cmd == "btn" || cmd == "tap") {
+                    std::string name, action;
+                    iss >> name >> action;
+                    SDL_GameControllerButton b = SDL_GameControllerGetButtonFromString(name.c_str());
+                    if (b == SDL_CONTROLLER_BUTTON_INVALID) {
+                        BD_LOG("UDP", "btn: unknown '%s'", name.c_str());
+                        continue;
+                    }
+                    if (cmd == "btn" && (action == "down" || action == "up")) {
+                        replayInject((int)b, action == "down");
+                    } else {
+                        int hold = 120;
+                        if (action.size() > 0) hold = std::max(1, std::atoi(action.c_str()));
+                        replayInject((int)b, true);
+                        udp_taps.push_back({SDL_GetTicks() + (Uint32)hold, (int)b});
+                    }
+                } else if (cmd == "touch") {
+                    std::string op;
+                    iss >> op;
+                    float x = udp_touch_x, y = udp_touch_y;
+                    iss >> x >> y;
+                    const float dw = (float)bd_device_display_width();
+                    const float dh = (float)bd_device_display_height();
+                    if (op == "down") {
+                        udp_touch_x = x; udp_touch_y = y; udp_touch_active = true;
+                        injectTouch(0, x, y, dw, dh, true, "udp");
+                    } else if (op == "move") {
+                        udp_touch_x = x; udp_touch_y = y;
+                        injectTouch(0, x, y, dw, dh, true, "udp");
+                    } else if (op == "up") {
+                        injectTouch(0, udp_touch_x, udp_touch_y, dw, dh, false, "udp");
+                        udp_touch_active = false;
+                    }
+                    BD_LOG("UDP", "touch %s %.0f,%.0f", op.c_str(), x, y);
+                } else if (cmd == "mark") {
+                    std::string tag;
+                    std::getline(iss, tag);
+                    BD_LOG("UDP", "mark%s", tag.c_str());
+                } else {
+                    BD_LOG("UDP", "unknown command '%s'", line.c_str());
+                }
+            }
+        }
+        if (!udp_taps.empty()) {
+            Uint32 now = SDL_GetTicks();
+            for (auto it = udp_taps.begin(); it != udp_taps.end();) {
+                if (now >= it->at) {
+                    replayInject(it->button, false);
+                    it = udp_taps.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    };
+
     auto replayTick = [&]() {
         if (replay.empty() && power_replay.empty() && axis_replay.empty()) return;
         Uint32 now = SDL_GetTicks() - replay_t0;
@@ -1304,6 +1442,7 @@ void InputBackend::runEventLoop()
         bd_haptics::update();
         SDL_Delay(4); // Be a good citizen
         replayTick();
+        udpTick();
     }
     bd_haptics::shutdown();
 }
@@ -1753,6 +1892,50 @@ extern "C" int bd_input_inject_touch(int pointerId, float x, float y,
     return InputBackend::instance().injectTouch(pointerId, x, y, designWidth,
                                                 designHeight, down != 0,
                                                 source) ? 1 : 0;
+}
+
+// Pointer move without a press. The il2cpp UI-automation patch in main.cpp
+// (ui_hover / ui_click) calls this with Android MotionEvent action codes:
+// 7 = ACTION_HOVER_MOVE, 2 = ACTION_MOVE, 0 = ACTION_DOWN, 1 = ACTION_UP.
+bool InputBackend::injectHover(float x, float y, float designWidth, float designHeight)
+{
+    if (!onMotion || designWidth <= 0.0f || designHeight <= 0.0f ||
+        !std::isfinite(x) || !std::isfinite(y))
+        return false;
+
+    const int displayWidth = bd_device_display_width();
+    const int displayHeight = bd_device_display_height();
+    if (displayWidth <= 0 || displayHeight <= 0)
+        return false;
+
+    const float touchX = x * (static_cast<float>(displayWidth) / designWidth);
+    const float touchY = y * (static_cast<float>(displayHeight) / designHeight);
+    auto motionEvent = std::make_shared<jnivm::android::view::MotionEvent>(
+        devices[INPUT_ID_MOUSE],
+        jnivm::android::view::MotionEvent::ACTION_HOVER_MOVE, touchX, touchY);
+    motionEvent->pointers = { { 0, touchX, touchY } };
+    motionEvent->buttonState = 0;
+    onMotion(motionEvent);
+    return true;
+}
+
+extern "C" int bd_input_inject_mouse(float x, float y, float designWidth,
+                                     float designHeight, int action)
+{
+    auto& backend = InputBackend::instance();
+    switch (action) {
+    case 7:  // ACTION_HOVER_MOVE
+        return backend.injectHover(x, y, designWidth, designHeight) ? 1 : 0;
+    case 2:  // ACTION_MOVE
+    case 0:  // ACTION_DOWN
+        return backend.injectTouch(0, x, y, designWidth, designHeight, true,
+                                   "mouse") ? 1 : 0;
+    case 1:  // ACTION_UP
+        return backend.injectTouch(0, x, y, designWidth, designHeight, false,
+                                   "mouse") ? 1 : 0;
+    default:
+        return 0;
+    }
 }
 
 extern "C" int bd_input_set_controller_capture(int enabled)
