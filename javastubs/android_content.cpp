@@ -90,11 +90,18 @@ static std::string bd_compute_source_dir()
     }
     // Unity's Android StreamingAssets resolver only retains the package host
     // when sourceDir looks like an APK. Our offline staging keeps the unpacked
-    // asset tree and usually has no physical APK, so provide the corresponding
-    // stable logical path; the media thunk maps its parent back to gamedata.
+    // asset tree and usually has no physical APK, so fall back to the real
+    // directory that holds assets/bin/Data.
+    //
+    // Do NOT fabricate "<cwd>/UnityDataAssetPack.apk" here: Unity then believes
+    // the payload is a staged APK, tries to mount "<that path>/assets/bin/Data",
+    // fails because nothing exists, and blocks in the first nativeRender with
+    //   AlertDialog: "Not enough storage space to install required resources."
+    // or "Unable to initialize the Unity Engine." (FiveHearts, 2026-11-04).
+    // A directory sourceDir makes Unity read the extracted tree directly, which
+    // is what the September builds did and what the other disk-staged ports use.
     if (source.empty() || !std::filesystem::path(source).has_extension()) {
-        std::filesystem::path logical = std::filesystem::current_path() / "UnityDataAssetPack.apk";
-        source = logical.lexically_normal().string();
+        source = std::filesystem::current_path().lexically_normal().string();
     }
     return source;
 }

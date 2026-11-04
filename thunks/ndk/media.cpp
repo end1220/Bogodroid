@@ -1,5 +1,6 @@
 #include "media.h"
 #include "bd_video.h"
+#include "cedar_decoder.h"
 #include "logging.h"
 
 extern "C" {
@@ -65,6 +66,21 @@ int64_t monotonic_us()
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// Where the CedarC libraries live: `libs/` next to the executable, which is how
+// the port ships them. BD_CEDAR_LIBS overrides it for bench runs on a dev box.
+std::string cedar_libs_dir()
+{
+    if (const char* override_dir = getenv("BD_CEDAR_LIBS"))
+        return override_dir;
+    char path[4096]{};
+    const ssize_t len = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (len <= 0)
+        return "libs";
+    const std::string exe(path, static_cast<size_t>(len));
+    const size_t slash = exe.find_last_of('/');
+    return (slash == std::string::npos ? std::string(".") : exe.substr(0, slash)) + "/libs";
 }
 
 struct IoState {
@@ -293,6 +309,10 @@ struct AMediaCodec {
     // the decoder. The I420 we decode in its place has to be published to the
     // video texture by hand - see javastubs/bd_video.h.
     bool surface_mode{};
+    // Hardware H.264: when the CedarC libraries ship next to the executable the
+    // VPU decodes every video and the FFmpeg decoder is never opened.
+    std::unique_ptr<cedar::Decoder> cedar;
+    bool cedar_enabled{};
     size_t get_buffer_calls{};
     size_t render_calls{};
     size_t input_dequeues{};
@@ -424,6 +444,94 @@ struct AMediaCodec {
         return true;
     }
 
+    // CedarC hands back YV12 with a fixed luma stride (1280 for a 720p clip) and
+    // a per-plane offset for cropping; the bridge wants tightly packed I420, so
+    // copy row by row and put U ahead of V.
+    bool append_cedar(const cedar::Picture& picture, CodecOutput& output) {
+        const int width = picture.width;
+        const int height = picture.height;
+        if (width <= 0 || height <= 0 || !picture.y || !picture.u || !picture.v)
+            return false;
+        output.bytes.resize(static_cast<size_t>(width) * height * 3 / 2);
+        uint8_t* dst = output.bytes.data();
+
+        const uint8_t* y_src = picture.y +
+            static_cast<size_t>(picture.top_offset) * picture.stride_y + picture.left_offset;
+        for (int row = 0; row < height; ++row)
+            std::memcpy(dst + static_cast<size_t>(row) * width,
+                        y_src + static_cast<size_t>(row) * picture.stride_y, width);
+
+        uint8_t* u_dst = dst + static_cast<size_t>(width) * height;
+        uint8_t* v_dst = u_dst + static_cast<size_t>(width) * height / 4;
+        const int chroma_width = width / 2;
+        const int chroma_height = height / 2;
+        const int chroma_top = picture.top_offset / 2;
+        const int chroma_left = picture.left_offset / 2;
+        const uint8_t* u_src = picture.u +
+            static_cast<size_t>(chroma_top) * picture.stride_u + chroma_left;
+        const uint8_t* v_src = picture.v +
+            static_cast<size_t>(chroma_top) * picture.stride_v + chroma_left;
+        for (int row = 0; row < chroma_height; ++row) {
+            std::memcpy(u_dst + static_cast<size_t>(row) * chroma_width,
+                        u_src + static_cast<size_t>(row) * picture.stride_u, chroma_width);
+            std::memcpy(v_dst + static_cast<size_t>(row) * chroma_width,
+                        v_src + static_cast<size_t>(row) * picture.stride_v, chroma_width);
+        }
+
+        output.width = width;
+        output.height = height;
+        output.color_matrix = picture.bt709 ? bd_video::ColorMatrix::BT709
+                                            : bd_video::ColorMatrix::BT601;
+        output.color_range = bd_video::ColorRange::Limited;
+        return true;
+    }
+
+    // Blocks while the guest is behind, exactly like drain() does for the FFmpeg
+    // path: a decoded frame is never dropped, the producer stalls instead.
+    void enqueue(CodecOutput&& output) {
+        std::unique_lock<std::mutex> lock(mutex);
+        ready.wait(lock, [&] {
+            return worker_stop || !started || pending.size() < MAX_QUEUED_OUTPUTS;
+        });
+        if (worker_stop || !started)
+            return;
+        pending.push_back(std::move(output));
+        if (pending.size() > peak_pending)
+            peak_pending = pending.size();
+        ready.notify_all();
+    }
+
+    void on_cedar_picture(const cedar::Picture& picture) {
+        if (decoded_frames < 3) {
+            BD_LOG("MEDIA", "cedar frame=%zu %dx%d stride=%d pts=%lld",
+                   decoded_frames, picture.width, picture.height, picture.stride_y,
+                   static_cast<long long>(picture.pts_us));
+        }
+        CodecOutput output;
+        output.index = next_output_index++;
+        output.pts = picture.pts_us;
+        if (!append_cedar(picture, output))
+            return;
+        ++decoded_frames;
+        enqueue(std::move(output));
+    }
+
+    void push_eos(int64_t pts) {
+        CodecOutput eos;
+        eos.index = next_output_index++;
+        eos.pts = pts;
+        eos.flags = AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
+        std::unique_lock<std::mutex> lock(mutex);
+        ready.wait(lock, [&] {
+            return worker_stop || !started || pending.size() < MAX_QUEUED_OUTPUTS;
+        });
+        if (worker_stop || !started)
+            return;
+        reset_input_pool();
+        pending.push_back(std::move(eos));
+        ready.notify_all();
+    }
+
     bool append_audio(AVFrame* frame, CodecOutput& output) {
         int64_t in_layout = frame->channel_layout;
         if (!in_layout)
@@ -479,21 +587,7 @@ struct AMediaCodec {
                 }
                 ++decoded_frames;
                 ++produced;
-                {
-                    std::unique_lock<std::mutex> lock(mutex);
-                    ready.wait(lock, [&] {
-                        return worker_stop || !started ||
-                               pending.size() < MAX_QUEUED_OUTPUTS;
-                    });
-                    if (worker_stop || !started) {
-                        av_frame_unref(frame);
-                        break;
-                    }
-                    pending.push_back(std::move(output));
-                    if (pending.size() > peak_pending)
-                        peak_pending = pending.size();
-                    ready.notify_all();
-                }
+                enqueue(std::move(output));
             }
             av_frame_unref(frame);
         }
@@ -524,6 +618,32 @@ struct AMediaCodec {
                 input_packet = std::move(queued_inputs.front());
                 queued_inputs.pop_front();
                 release_input_slot(input_packet.index);
+            }
+
+            const bool end_of_stream =
+                (input_packet.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+            if (cedar) {
+                const int64_t cedar_start = monotonic_us();
+                if (end_of_stream) {
+                    cedar->flush([this](const cedar::Picture& picture) {
+                        on_cedar_picture(picture);
+                    });
+                } else {
+                    cedar->feed_avcc(
+                        input_packet.storage.data(), input_packet.packet_size,
+                        input_packet.pts, [this](const cedar::Picture& picture) {
+                            on_cedar_picture(picture);
+                        });
+                }
+                {
+                    const int64_t send_cost = monotonic_us() - cedar_start;
+                    std::lock_guard<std::mutex> lock(mutex);
+                    send_us += static_cast<uint64_t>(send_cost);
+                    ++send_samples;
+                }
+                if (end_of_stream)
+                    push_eos(input_packet.pts);
+                continue;
             }
 
             AVPacket packet{};
@@ -560,23 +680,8 @@ struct AMediaCodec {
             }
 
             drain();
-            if (input_packet.flags &
-                AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
-                CodecOutput eos;
-                eos.index = next_output_index++;
-                eos.pts = input_packet.pts;
-                eos.flags = AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM;
-                std::unique_lock<std::mutex> lock(mutex);
-                ready.wait(lock, [&] {
-                    return worker_stop || !started ||
-                           pending.size() < MAX_QUEUED_OUTPUTS;
-                });
-                if (!worker_stop && started) {
-                    reset_input_pool();
-                    pending.push_back(std::move(eos));
-                    ready.notify_all();
-                }
-            }
+            if (end_of_stream)
+                push_eos(input_packet.pts);
         }
         BD_LOG("MEDIA", "decode worker stopped tid=%d",
                (int)syscall(__NR_gettid));
@@ -911,14 +1016,32 @@ ABI_ATTR media_status_t AMediaExtractor_setDataSourceCustom(
            static_cast<long long>(io->length));
     return extractor_open_io(extractor, std::move(io));
 }
+// Diagnostic knob: present only the first N tracks to the guest. Unity opens one
+// decoder and one AudioSource per audio track, so trimming a 4-track clip (video
+// + bgm/voice/sfx) to 2 is the shortest path from "this clip stutters" to "the
+// extra audio tracks are the reason". 0 (unset) keeps every track.
+size_t extractor_track_limit()
+{
+    static const size_t limit = [] {
+        const char* raw = getenv("BD_MEDIA_TRACK_LIMIT");
+        return raw ? static_cast<size_t>(atoi(raw)) : static_cast<size_t>(0);
+    }();
+    return limit;
+}
+
 ABI_ATTR size_t AMediaExtractor_getTrackCount(AMediaExtractor* extractor) {
     size_t count =
         extractor && extractor->format ? extractor->format->nb_streams : 0;
+    const size_t limit = extractor_track_limit();
+    if (limit && count > limit)
+        count = limit;
     BD_LOG("MEDIA", "extractor track count=%zu", count);
     return count;
 }
 ABI_ATTR AMediaFormat* AMediaExtractor_getTrackFormat(
     AMediaExtractor* extractor, size_t index) {
+    const size_t limit = extractor_track_limit();
+    if (limit && index >= limit) return nullptr;
     if (!extractor || !extractor->format ||
         index >= extractor->format->nb_streams) return nullptr;
     AVStream* stream = extractor->format->streams[index];
@@ -1209,8 +1332,12 @@ ABI_ATTR media_status_t AMediaCodec_configure(
         avcodec_parameters_to_context(codec->context, format->codecpar) < 0)
         return AMEDIA_ERROR_UNKNOWN;
     codec->context->pkt_timebase = AVRational{1, 1000000};
-    codec->async_decode =
-        codec->context->codec_type == AVMEDIA_TYPE_VIDEO;
+    // Video decodes on a worker; audio stays synchronous (see queueInputBuffer).
+    codec->async_decode = codec->context->codec_type == AVMEDIA_TYPE_VIDEO;
+    // Every video on the handheld is H.264; when the VPU libraries are next to
+    // the executable, that decoder replaces FFmpeg entirely.
+    codec->cedar_enabled = codec->codec_id == AV_CODEC_ID_H264 &&
+        cedar::Decoder::ensure_loaded(cedar_libs_dir());
     // Decode tuning. The defaults keep FFmpeg's own choices, so what runs is the
     // "baseline" row of BD_MEDIA_BENCH unless a knob says otherwise - start with
     // BD_MEDIA_BENCH on the device, then enable the winner here.
@@ -1239,14 +1366,28 @@ ABI_ATTR media_status_t AMediaCodec_configure(
 ABI_ATTR media_status_t AMediaCodec_start(AMediaCodec* codec) {
     if (!codec || !codec->context)
         return AMEDIA_ERROR_UNKNOWN;
-    int result = avcodec_open2(codec->context, codec->decoder, nullptr);
-    if (result < 0) {
-        char error[AV_ERROR_MAX_STRING_SIZE]{};
-        av_strerror(result, error, sizeof(error));
-        BD_LOG("MEDIA", "codec start failed: %s (%d)", error, result);
-        return AMEDIA_ERROR_UNKNOWN;
+    if (codec->cedar_enabled) {
+        codec->cedar = std::make_unique<cedar::Decoder>();
+        if (!codec->cedar->open(codec->context->extradata,
+                                codec->context->extradata_size,
+                                codec->context->width, codec->context->height)) {
+            BD_LOG("MEDIA", "cedar decoder open failed, video cannot play");
+            codec->cedar.reset();
+            codec->cedar_enabled = false;
+            return AMEDIA_ERROR_UNKNOWN;
+        }
+        BD_LOG("MEDIA", "codec started (cedar) %dx%d", codec->context->width,
+               codec->context->height);
+    } else {
+        int result = avcodec_open2(codec->context, codec->decoder, nullptr);
+        if (result < 0) {
+            char error[AV_ERROR_MAX_STRING_SIZE]{};
+            av_strerror(result, error, sizeof(error));
+            BD_LOG("MEDIA", "codec start failed: %s (%d)", error, result);
+            return AMEDIA_ERROR_UNKNOWN;
+        }
+        BD_LOG("MEDIA", "codec started type=%d", codec->context->codec_type);
     }
-    BD_LOG("MEDIA", "codec started type=%d", codec->context->codec_type);
     {
         std::lock_guard<std::mutex> lock(codec->mutex);
         codec->started = true;
@@ -1269,6 +1410,7 @@ ABI_ATTR media_status_t AMediaCodec_stop(AMediaCodec* codec) {
     }
     if (codec->async_decode)
         codec->stop_worker();
+    codec->cedar.reset();
     codec->clear_output();
     return AMEDIA_OK;
 }
@@ -1281,12 +1423,35 @@ ABI_ATTR media_status_t AMediaCodec_flush(AMediaCodec* codec) {
     }
     if (codec->async_decode)
         codec->stop_worker();
-    avcodec_flush_buffers(codec->context);
+    if (codec->cedar) {
+        // CedarC has no flush: rebuild the engine, which is ~3 ms.
+        codec->cedar->close();
+        codec->cedar->open(codec->context->extradata,
+                           codec->context->extradata_size,
+                           codec->context->width, codec->context->height);
+    } else {
+        avcodec_flush_buffers(codec->context);
+    }
     codec->clear_output();
     if (restart && codec->async_decode)
         codec->start_worker();
     return AMEDIA_OK;
 }
+// Unity polls MediaCodec with a zero timeout in a tight loop, so the original
+// code put a 1 ms floor under every empty poll to keep a dead player from eating
+// a core. That floor is what made multi-track clips unplayable: with three audio
+// tracks the guest's media thread spent the entire playback inside those sleeps
+// (log: audio out(try=9075) over 9.5 s of audio) and starved the video loop.
+// Measured on the H700 with a 720p30 clip that carries bgm/voice/sfx: 4 tracks
+// -> 7.9 fps, the same clip trimmed to 2 tracks -> 28.3 fps.
+//
+// A zero timeout now means a zero wait - the caller gets TRY_AGAIN immediately
+// and decides when to come back. A real timeout is honoured, capped at 100 ms.
+std::chrono::microseconds poll_wait(int64_t timeout_us) {
+    if (timeout_us <= 0) return std::chrono::microseconds(0);
+    return std::chrono::microseconds(std::min<int64_t>(timeout_us, 100000));
+}
+
 ABI_ATTR ssize_t AMediaCodec_dequeueInputBuffer(
     AMediaCodec* codec, int64_t timeout_us) {
     if (!codec) return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
@@ -1308,11 +1473,7 @@ ABI_ATTR ssize_t AMediaCodec_dequeueInputBuffer(
     auto available = [&] {
         return !codec->started || codec->free_input_slots() > 0;
     };
-    // A nominal zero timeout is legal but Unity polls it continuously. A 1 ms
-    // floor preserves responsiveness while preventing a failed player from
-    // consuming an entire CPU core.
-    auto wait = std::chrono::microseconds(
-        timeout_us > 0 ? std::min<int64_t>(timeout_us, 100000) : 1000);
+    auto wait = poll_wait(timeout_us);
     if (!available())
         codec->ready.wait_for(lock, wait, available);
     if (!codec->started) {
@@ -1364,8 +1525,7 @@ ABI_ATTR media_status_t AMediaCodec_queueInputBuffer(
     // Audio retains the synchronous path. It is not connected to the
     // SurfaceTexture bridge, and Unity frequently creates tiny probe codecs
     // whose lifetime is shorter than the cost of starting another thread.
-    if (!codec->async_decode) {
-        AVPacket packet{};
+    if (!codec->async_decode) {        AVPacket packet{};
         AVPacket* packet_ptr = nullptr;
         if (!(flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)) {
             av_init_packet(&packet);
@@ -1436,8 +1596,7 @@ ABI_ATTR ssize_t AMediaCodec_dequeueOutputBuffer(
         return !codec->started || codec->format_changed ||
                !codec->pending.empty();
     };
-    auto wait = std::chrono::microseconds(
-        timeout_us > 0 ? std::min<int64_t>(timeout_us, 100000) : 1000);
+    auto wait = poll_wait(timeout_us);
     if (codec->pending.empty())
         codec->ready.wait_for(lock, wait, available);
     if (codec->format_changed) {

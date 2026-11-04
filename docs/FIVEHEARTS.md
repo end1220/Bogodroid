@@ -456,3 +456,39 @@ viewport 与 attachment 脱钩 → 画面裁切。且 `glTexStorage2D` 不可变
 | `javastubs/bd_video.{h,cpp}` | 视频桥：I420→RGBA、发布帧、SurfaceTexture 注册 |
 | `thunks/ndk/media.cpp` | `AMediaExtractor`/`AMediaCodec` 的 FFmpeg 实现 |
 | `thunks/khronos/gles2.cpp` | external bind 重定向、shader 改写、绘制点重绑 |
+
+---
+
+## 8. 多音轨视频只有 8 fps：1 ms 轮询下限（2026-11）
+
+**现象**：剧情 `1_01_0_0`（720p30，4 轨 = 1 视频 + bgm/voice/sfx 3 条 AAC）稳定在
+`publish 7.9~8.0 fps`、`swap 8.0 fps`，画面和声音一起卡；`LOBBY`（无音轨）30 fps
+正常，开场 `INTRO`（1 音轨）27 fps。硬解本身正常（`codec started (cedar)`，
+`guest video step 0.1 ms avg`，`1.0 submits per publish` 无丢帧）。
+
+**定位链（全部实测，不改游戏代码）**：
+
+| 证据 | 结论 |
+|---|---|
+| 把剧情包改名成 `intro.bundle` 在开场场景播，仍然 8 fps | 与场景/渲染复杂度无关 |
+| `BD_MEDIA_TRACK_LIMIT=2`（只暴露视频+1 音频）→ `28.3 fps` | 成本随**音轨数**线性增长 |
+| CPU `75~88% id`，主线程 futex 采样落在 3 个音频 codec 的 `&ready` | 不是在算，是在等 |
+| 加 timeout 日志后：Unity 全部传 `timeout=0`，每个 codec 每出 1 帧空轮询约 20 次 | 轮询成本 × codec 个数 |
+| 旧代码把 `timeout=0` 当作 1 ms 等待 | 4 codec × 20 次 × 1 ms ≈ 80 ms/帧 = 8 fps |
+
+**修复**（`thunks/ndk/media.cpp`，`poll_wait()`）：
+
+- `timeout<=0` 不再等待，立即返回 `TRY_AGAIN_LATER`（NDK 语义本来就是不阻塞）；
+  `timeout>0` 仍按原样等待，上限 100 ms。
+- 修复后同一条 4 轨视频：`publish 30.0 fps`、`swap 53~55 fps`、音频仍实时推送
+  （`fmod pushed` ≈ 99k 样本/秒）。
+- 代价：播放期间主线程基本占满 1 个核（`unityloader` ≈ 94%），整机仍约 75% idle。
+  要省电可在 `poll_wait()` 里加「连续空轮询 N 次后等 200 µs」的退避，注意别把
+  每次轮询的成本加回帧预算。
+- 顺手留了诊断开关 `BD_MEDIA_TRACK_LIMIT=<n>`（默认不生效）：只把前 n 轨报给
+  guest，以后遇到「多音轨才卡」的问题可以直接 A/B。
+
+**配套工具**（`../LinuxArmPorts/fivehearts_port_stage/hwtools/`）：
+`probe_uaddr.py`（把主线程 futex uaddr 映射到哪个 codec）、`probe_wait.py`
+（等待片段长度分布）、`gpuprobe.sh`（GPU 频率/温度，排除 GPU 瓶颈）、
+`relaunch2.sh`（带 `BD_ENV` 重启，用于改环境变量做 A/B）。

@@ -155,6 +155,7 @@ add_executable(${CMAKE_PROJECT_NAME}
     thunks/ndk/alooper.c
     thunks/ndk/asset_manager.c
     thunks/ndk/media.cpp
+    thunks/ndk/cedar_decoder.cpp
 
     thunks/khronos/egl.cpp
     thunks/khronos/gles2.cpp
@@ -174,6 +175,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PUBLIC
     ${CMAKE_SOURCE_DIR}/thunks/
     ${CMAKE_SOURCE_DIR}/thunks/libc/
     ${CMAKE_SOURCE_DIR}/thunks/ndk/
+    ${CMAKE_SOURCE_DIR}/thunks/ndk/cedar_include/
     ${CMAKE_SOURCE_DIR}/thunks/khronos/
     ${CMAKE_SOURCE_DIR}/thunks/egl_sdl/
     ${CMAKE_SOURCE_DIR}/platform/common
