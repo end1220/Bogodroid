@@ -723,3 +723,48 @@ bundle：`+35 MB` 和 `+21 MB` 都发生在这一两帧里，managed 侧纹丝�
 `persistentDataPath` 下建文件即可，默认全部关闭）：
 `ui_dump_on`（右下角元素 dump）、`ui_dump_all_on`（全部元素）、
 `ui_hide_video_at`（内容为秒数，到点关视频层）、`ui_hide_all_at`（到点关全部 Canvas）。
+
+### 9.8 手柄吸附两处修正 + 剧情 UI 贴边（2026-11-05）
+
+**1) 吸附后光标会漂走**：原来吸附只在"方向边沿"改一次坐标，之后按住方向键
+仍在走自由移动，所以落点取决于按多久。修法：吸到目标后
+`VirtualPointer.LockUntilRelease()`，方向回到中立前不再移动；按下 A 开始
+拖拽时 `ClearLock()` 解除（否则按住 A 拖不动）。另外把"方向松手就清
+`_lastMoveDir`"提到 engaged 判断之前，否则上一步的方向会残留，下一次按同方向
+判成"还在同一方向"而不吸附。
+
+容器实测：`[PadSnap] dir=(1.00,0.00) → (549,98) target=Button_Chapter`，
+按住 1.6s 与再等 1.2s 光标都停在 `(549,98)`。
+
+**2) 剧情节点图吸不到节点**：章节图上的节点是 `ChapterMapNodeClick`（自定义
+点击），不是 `Selectable`，所以 `Selectable.allSelectablesArray` 永远扫不到。
+修法：吸附候选里追加一遍 `ChapterMapNodeClick`（0.25s 缓存），并且剔除
+**屏幕外**的候选（滚出视野的节点吸过去只会把光标贴到边上）。
+
+实测：`[PadSnap] dir=(-1.00,0.00) → (464,240) score=60 target=Node_10200`。
+
+**3) 剧情 UI 没能贴到屏幕边界（未完成）**：视频已经铺满 4:3，但顶栏
+（Back/Home）和播放控件那排仍然贴在原 16:9 盒子的边上。原因在 prefab 里：
+
+```
+[StoryUiRect] Root      a=(0,0)-(1,1) pv=(0.5,0.5) rect=(1920x1080)
+[StoryUiRect] Interface a=(0,0)-(1,0) pv=(0.5,0)  ap=(0,-250) rect=(1920x250)
+[StoryUiRect] Back      a=(0,1)-(0,1) pv=(0,1)    ap=(31,70)  rect=(68x61)
+```
+
+`Interface` 整条底栏挂在 1080 盒子的**下沿之外**（ap.y=-250），顶栏也挂在上沿
+外，所以盒子是 1080 时它们恰好落在 1440 画布可见区内。试过四种改法都没成：
+
+| 改法 | 结果 |
+|------|------|
+| 把 UIStoryOption 撑到 1920x1440 | Back/Home 与播放控件被推出屏幕（y=493 / -32） |
+| 再撑 Root 的 sizeDelta | Root 是拉伸锚点，sizeDelta 叠加到父节点，更离谱（y=733 / -272） |
+| 整层按 1440/1080 放大 | X 方向也放大，Back 跑到 x=-78 |
+| 按屏幕像素逐帧对齐 24 帧 | 坐标纹丝不动——入场动画/布局组每帧把它们摆回去 |
+
+字幕层已经改成 `StoryVideoFit.UiSize`（铺满时 1920x1440），字幕会落到屏幕
+底部（实测 y≈455/480），这部分是有效的。
+
+**正解**：要真贴边，得改 prefab `UIStoryOption`——把 Root/Interface/Back/Home
+的锚点按 1920x1440 重排，或者关掉它的入场 Tween 再用 `CoFitStoryUi()`
+（代码已经留好，取消注释即可）。代码侧硬顶不过动画。
