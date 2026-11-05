@@ -669,6 +669,56 @@ bash /work/scripts/fivehearts/nodemap.sh    # 剧情节点图：左右各拖一�
 都命中；节点图左右拖动 RMSE 0.019 / 0.067；拖动期间 `[PadSnap]` 计数不变。
 
 
+### 9.7 运行时内存与 INTRO→LOBBY 卡顿（2026-11-05）
+
+探针：`Assets/FiveHearts/Scripts/Debug/PerfProbe.cs`，每帧一次
+`GameBootstrap.Update` → 每秒一行 `[Perf] fps/avg/max/unity/mono/gc`，
+单帧 ≥150 ms 打一条 `[Hitch] <ms> @<秒> unity=.. gc=..`；标签已进
+`DiagFileLogger` 白名单，掌机上也会落到 `conf/diag_trace.log`。
+采样脚本 `scripts/fivehearts/memwatch.sh`（0.5s 采 `/proc/<pid>/status` +
+`smaps_rollup`，关键时刻存 `smaps` top10）。
+
+**Unity 堆（跨环境可比）**
+
+| 阶段 | unity | mono/gc |
+|------|-------|---------|
+| 启动完（INTRO 播放中） | 114.5 MB | 12.3 MB |
+| 跳过 INTRO 那一帧之后 | 149.4 MB | 12.4 MB |
+| LOBBY 视频起来 | 170–173 MB | 12.5 MB |
+| 进章节列表（大厅已关） | 157 MB | 15.7 MB |
+| 章节节点图 | 173.6 MB | 14.1 MB |
+| 剧情视频播放中 | 173.6 MB | 13.4 MB |
+| 退出回大厅 | 154 MB | 16.2 MB |
+
+managed 堆只有 13–16 MB，**其余全是 native（贴图/网格/bundle/解码器）**，
+GC 基本没活干；掉下来的 13 MB 是 `UiMemory.RequestUnload` 关屏时
+`UnloadUnusedAssets` 释放的。
+
+**进程 RSS**（容器：789 MB 峰值）**不能当掌机数看**：`[anon]` 里 591–683 MB
+是 qemu 翻译缓存 + swrast/LLVM 软件 GL（详见 `build_out/mem_timeline.png`），
+真机要等掌机开机后用同一个探针量。
+
+**INTRO→LOBBY 的卡顿（容器实测）**
+
+```
+[Hitch] 7687ms @16.6s unity=114.5→149.4MB   ← 跳过 INTRO 后一次性实例化 UILobby
+[Hitch] 1351ms @19.5s unity=170.1MB          ← lobby 视频 bundle/首帧
+[Hitch] 641/671/1729ms                       ← 进场动画 + 首播
+[Hitch] 2126ms @29.6s unity=157.0MB          ← 离开大厅，UnloadUnusedAssets
+```
+
+容器是 qemu 模拟（稳态才 17 fps），真机按 3–4 倍折算仍是**一秒级的单帧**，
+与"明显卡"一致。根因是同步 `Instantiate` 单个大 prefab + 同时加载 lobby 视频
+bundle：`+35 MB` 和 `+21 MB` 都发生在这一两帧里，managed 侧纹丝不动。
+
+可选优化（按风险从低到高）：
+
+1. INTRO 播放期间就把 `UILobby` 预实例化到隐藏 canvas，切换时只 `SetActive`；
+2. 切换完成后对 INTRO 的 sub 调 `UiMemory.RequestUnload`，把视频/图集还回去；
+3. 大厅 prefab 拆成"静态框 + 动态卡"，卡片异步补；
+4. 切换期间显示遮罩，等 `LOBBY 播放中` 再揭开（最省事，但不减少耗时）。
+
+
 **诊断探针**（`Assets/FiveHearts/Scripts/Debug/UiDumpProbe.cs`，
 `persistentDataPath` 下建文件即可，默认全部关闭）：
 `ui_dump_on`（右下角元素 dump）、`ui_dump_all_on`（全部元素）、
