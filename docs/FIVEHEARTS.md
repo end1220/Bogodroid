@@ -768,3 +768,49 @@ bundle：`+35 MB` 和 `+21 MB` 都发生在这一两帧里，managed 侧纹丝�
 **正解**：要真贴边，得改 prefab `UIStoryOption`——把 Root/Interface/Back/Home
 的锚点按 1920x1440 重排，或者关掉它的入场 Tween 再用 `CoFitStoryUi()`
 （代码已经留好，取消注释即可）。代码侧硬顶不过动画。
+
+### 9.9 大厅加载减负（2026-11-05）
+
+探针：`[PrefabLoad]`（UIPrefabHost：load/instantiate/activate/节点数）、
+`[LobbyLoad]`（UILobbyView.Show 各段 + 视频 bundle/clip/prepare）、
+`[LobbyStat]`/`[LobbySub]`（节点/图片/粒子/补间统计，需 `conf/pad_debug.on`）。
+容器（qemu，约比真机慢 3~4 倍）实测原始数据：
+
+| 阶段 | 耗时（容器） |
+|------|-------------|
+| UILobby prefab load（Resources） | 213 ms |
+| instantiate | 78 ms |
+| activate（SetActive 触发整树 OnEnable） | 3 ms |
+| Show：prepareBtn/restPoses/base/wire/videoMode | 3/0/13/5/4 ms |
+| **Show：videoStart（`AudioService.PlayBgm`）** | **5792 ms** |
+| 视频：RT/player/bundle/clip | 7/2/129/8 ms |
+| 视频 Prepare | 523 ms |
+
+**根因**：`AudioService.Clip()` 用 `Resources.Load<AudioClip>` 同步解压 BGM，
+曲子第一次播就卡在 INTRO→LOBBY 那一帧。改成异步（`Resources.LoadAsync` +
+协程，加载完再播；已加载过的走同步快路径）后：
+
+```
+[LobbyLoad] show prepareBtn=3ms ... videoStart=8ms total=33ms     ← 原 5821ms
+[Audio] BGM LOBBY 异步就绪 891ms                                   ← 离开主线程关键路径
+```
+
+**大厅视频**：bundle 169ms + clip 8ms + prepare 523ms 本来就不算大，但起播第一帧
+在容器里会吃一个 ~6s 的长帧（首个 decoded frame / 材质首绘，真机应远小于这个
+数量级）。现在起播延后 `conf/lobby_video_delay.txt`（默认 0.35s）：大厅先以
+海报顶住、按钮可交互，再把这一次长帧放到"已经看到大厅"之后。
+
+**prefab 拆分值不值得**：`[LobbySub]` 统计 UILobby 只有 72 个节点
+（Fixed 10 / Deco 6 / ParticleSystem 5 / SafeArea 49 / FadeImage 1），
+instantiate 78ms。按 Deco+Particle 拆出去最多省十几毫秒，**不建议动 prefab**；
+真正的开销在资源加载（音频）和首帧绘制。
+
+下一步可做（按收益排序）：
+
+1. 所有 `PlayBgm` 调用点已经自动走异步，注意 `PlaySfx` 首次也走同步
+   `Resources.Load`，音效多时可同样改；
+2. 章节选择 `UIChapterSelect activate=630ms`（容器）是下一个热点，
+   可把 `OnEnable` 里的列表构建分帧；
+3. 首个视频帧的长帧：若 Cedar 允许在 INTRO 期间并行 Prepare，可把大厅视频
+   预热到 INTRO 里；否则保持"海报 + 延后 0.35~1s 起播"；
+4. 真机复测：`[Hitch]`/`[Perf]` 已在包里，看 INTRO→LOBBY 现在是几百毫秒。
