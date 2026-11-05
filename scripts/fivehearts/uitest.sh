@@ -105,9 +105,25 @@ btn a; sleep 3; shot 02-pad-click
 assert_visible 02-pad-click "A 键点击后界面有响应"
 btn b; sleep 3; shot 03-pad-back
 
+echo "== 系统界面（触摸打开 → 手柄 B 关闭）"
+# 底部一排 + 右上设置：坐标取自大厅 UGUI 实际位置（640x480 设备像素）
+tour() { # name x y shot
+    mark "open-$1"; tapxy "$2" "$3"; sleep 4; shot "$4"
+    assert_visible "$4" "$1 打开"
+    mark "close-$1"; btn b; sleep 2; btn b; sleep 2; shot "$4-back"
+}
+tour album    33 432 11-album
+tour ranking  82 452 12-ranking
+tour achieve 130 447 13-achieve
+tour special 178 457 14-special
+tour setting 619  23 15-setting
+mark back-lobby; btn b; sleep 2; shot 16-lobby-return
+assert_visible 16-lobby-return "系统界面都能退回大厅"
+
 echo "== 故事 → 章节地图"
 mark story; tapxy 587 387; sleep 5; shot 04-chapter
 assert_visible 04-chapter "章节地图打开"
+
 mark chapter-1; tapxy 95 215
 base_node=$(count_of 'OnNodePrepared')
 wait_more 'OnNodePrepared' $((base_node-1)) 20 && ok "章节节点打开" || bad "章节节点没打开"

@@ -610,27 +610,32 @@ SECS=200 bash /work/scripts/fivehearts/uitest.sh     # 退出码 = FAIL 数是�
 | 拖动真的滚动了 | `compare -metric RMSE` 前后帧 | > 0.02 |
 | 手柄输入到游戏 | 读 log 里 `[PadCursor] pos=` 是否变化 | 位置变了 |
 
-**实测（2026-11-05，PASS=10 FAIL=0）**：
+**实测（2026-11-05，PASS=16 FAIL=0）**：
 
 ```
 PASS INTRO→LOBBY（A 键跳过）        PASS 章节地图打开
 PASS 大厅可见 (mean=0.44)           PASS 章节节点打开 idx=10100
 PASS 方向键推动光标 (320,240→6,64)   PASS 剧情视频开始播放 1_01_0_0
-PASS A 键点击后界面有响应            PASS 剧情视频铺满 4:3（top=0.23 bottom=0.21）
+PASS A 键点击后界面有响应            PASS 剧情视频铺满 4:3（top=0.24 bottom=0.20）
+PASS album 打开 (0.72)              PASS ranking 打开 (0.83)
+PASS achieve 打开 (0.63)            PASS special 打开 (0.61)
+PASS setting 打开 (0.76)            PASS 系统界面都能退回大厅
 PASS 拖动生效 (RMSE=0.066)
 ```
 
-取景那条断言就是这次"改成铺满"的验收：黑边模式上下边缘均值会是 ≈0，
-现在 top/bottom 都 > 0.2。
+走查顺序：INTRO → 大厅 → 方向键/A → 相册/排行/成就/特别/设置（触摸打开、
+手柄 B 关闭，每次回大厅）→ 故事 → 章节卡片 → 剧情视频（A 切 UI、B 退出）
+→ 回到章节地图拖一次。取景那条断言就是"改成铺满"的验收：黑边模式上下边缘
+均值会 ≈0，现在 top/bottom 都 > 0.2。
 
 已知坑：
 
 - **吸附（`[PadSnap]`）在大厅刚出现时不一定触发**——按钮还在做入场动画，
   `SnapToDirection` 找不到候选。测试里先等 8 秒再按方向键；吸附本身历史上
   跑通过 3 次（见 9.4）。
-- **相册卡片点不开**：相册列表能打开（截图有 6 张人物卡），但注入触摸点卡片
-  没有反应，`AlbumPlay` 不进。相册回放走的是同一个 `StoryVideoFit`，已被剧情
-  视频那条覆盖，先记为待查。
+- **相册回放（AlbumPlay）没走通**：相册列表能打开（6 张人物卡），但注入触摸
+  点卡片不进回放。相册回放走的是同一个 `StoryVideoFit`，已被剧情视频那条断言
+  覆盖，先记为待查。
 - 剧情节点图（章节地图）横向是 `ScrollRect`，只点击不够，必须 `drag`
   命令；`drag x1 y1 x2 y2 [steps] [ms]` 会按 steps 插值发 MOVE，最后 UP。
 
