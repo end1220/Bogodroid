@@ -549,6 +549,8 @@ viewport 与 attachment 脱钩 → 画面裁切。且 `glTexStorage2D` 不可变
   本机 `C:\ProgramData\Unity\Unity_lic.ulf` 是过期型 serial（StopDate 次日），
   属试用/临时许可。**换成正版许可（Personal 免费版就没有角标水印，只有启动
   splash）重新打包即可**；改引擎或遮罩都属于绕过许可，不做。
+- **已解决（2026-11-05）**：换成 `Tag="UnityPersonal" ValidTo="9999-12-31"`
+  的 Personal 许可后重新打包，容器截图右下角角标消失（同一场景同一时间点对比）。
 
 ### 9.4 剧情视频取景与 UDP 远程输入（2026-11-04）
 
@@ -586,6 +588,52 @@ mark 任意备注                       # 在 log.txt 里打点
 D-pad 走 KEYCODE_DPAD_*（Unity 映射成方向键）→ `GamepadInput.Move` 可读；
 摇杆轴（AXIS_X/Y）在无 SDL 手柄的容器里 Unity 读不到（`SDL_NumJoysticks=0`，
 `getMotionRange` 缺项），掌机上有真手柄才走这条，A/B 时注意区分。
+
+### 9.5 自动走查（`scripts/fivehearts/uitest.sh`）
+
+容器里没有真手柄，靠 UDP 注入 + 日志标记同步 + 截图断言，一条命令跑完整条主线：
+
+```
+SECS=200 bash /work/scripts/fivehearts/uitest.sh     # 退出码 = FAIL 数是否为 0
+```
+
+**同步**：不用固定 sleep 猜加载，`wait_more <日志模式> <基线次数>` 轮询
+`conf/diag_trace.log` 的标记计数（`LOBBY 播放中` / `OnNodePrepared` /
+`OnVideoPrepared name=`），出现新行才走下一步。
+
+**断言**（ImageMagick 量截图，不靠人眼）：
+
+| 断言 | 做法 | 门槛 |
+|------|------|------|
+| 界面真的有内容 | `-colorspace Gray -format %[fx:mean]` | > 0.02 |
+| 视频/取景铺满无黑边 | 上下各裁 8px 求均值 | 两侧都 > 0.03（黑边≈0） |
+| 拖动真的滚动了 | `compare -metric RMSE` 前后帧 | > 0.02 |
+| 手柄输入到游戏 | 读 log 里 `[PadCursor] pos=` 是否变化 | 位置变了 |
+
+**实测（2026-11-05，PASS=10 FAIL=0）**：
+
+```
+PASS INTRO→LOBBY（A 键跳过）        PASS 章节地图打开
+PASS 大厅可见 (mean=0.44)           PASS 章节节点打开 idx=10100
+PASS 方向键推动光标 (320,240→6,64)   PASS 剧情视频开始播放 1_01_0_0
+PASS A 键点击后界面有响应            PASS 剧情视频铺满 4:3（top=0.23 bottom=0.21）
+PASS 拖动生效 (RMSE=0.066)
+```
+
+取景那条断言就是这次"改成铺满"的验收：黑边模式上下边缘均值会是 ≈0，
+现在 top/bottom 都 > 0.2。
+
+已知坑：
+
+- **吸附（`[PadSnap]`）在大厅刚出现时不一定触发**——按钮还在做入场动画，
+  `SnapToDirection` 找不到候选。测试里先等 8 秒再按方向键；吸附本身历史上
+  跑通过 3 次（见 9.4）。
+- **相册卡片点不开**：相册列表能打开（截图有 6 张人物卡），但注入触摸点卡片
+  没有反应，`AlbumPlay` 不进。相册回放走的是同一个 `StoryVideoFit`，已被剧情
+  视频那条覆盖，先记为待查。
+- 剧情节点图（章节地图）横向是 `ScrollRect`，只点击不够，必须 `drag`
+  命令；`drag x1 y1 x2 y2 [steps] [ms]` 会按 steps 插值发 MOVE，最后 UP。
+
 
 
 **诊断探针**（`Assets/FiveHearts/Scripts/Debug/UiDumpProbe.cs`，
