@@ -641,6 +641,34 @@ PASS 拖动生效 (RMSE=0.066)
 
 
 
+### 9.6 手柄拖拽（章节列表 / 剧情节点图）
+
+`GamepadInputModule` 用 `PointerEventData(pointerId=-2)` 合成完整指针事件，
+所以"拖"和触摸是同一套：**按住 A → 推左摇杆/方向键 → 松开 A**。
+
+- 按下时 `Press()` 走 `pointerDown` 并记录 `pointerDrag`，移动时按帧发
+  `drag`，松开走 `pointerUp`/`click`（没超过拖拽阈值才算点击）。
+- 可拖对象：章节卡片列表、**剧情节点图画布**、滑块、判定圈、划线。
+- 一次滑动最多扫过一屏——光标到屏幕边缘就停，长图分几次滑即可。
+- `[PadDrag] 按住可拖 over=<命中的节点> drag=<拖拽目标>` 打在 diag 里，
+  能看出这次按在谁身上、拖的是 ScrollRect 还是节点。
+
+踩过的坑：吸附（9.4）原来在按住 A 时也会触发，拖动途中换个方向光标就被
+瞬移到最近的卡片上，滚动位置跟着跳一截。修法：`GamepadInput.ConfirmHeld`
+或 `pointerPress/pointerDrag` 非空时跳过 `SnapToDirection`。注意不能只看
+`pointerPress`——按在 ScrollRect 的 Viewport 上时不一定有 click 处理器。
+
+验证脚本：
+
+```
+bash /work/scripts/fivehearts/paddrag.sh    # 章节卡片列表：两次滑动都滚、无吸附
+bash /work/scripts/fivehearts/nodemap.sh    # 剧情节点图：左右各拖一次
+```
+
+实测（2026-11-05，容器）：`[PadDrag] drag=Scroll View` / `drag=Node_20100`
+都命中；节点图左右拖动 RMSE 0.019 / 0.067；拖动期间 `[PadSnap]` 计数不变。
+
+
 **诊断探针**（`Assets/FiveHearts/Scripts/Debug/UiDumpProbe.cs`，
 `persistentDataPath` 下建文件即可，默认全部关闭）：
 `ui_dump_on`（右下角元素 dump）、`ui_dump_all_on`（全部元素）、
