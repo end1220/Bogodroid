@@ -814,3 +814,55 @@ instantiate 78ms。按 Deco+Particle 拆出去最多省十几毫秒，**不建�
 3. 首个视频帧的长帧：若 Cedar 允许在 INTRO 期间并行 Prepare，可把大厅视频
    预热到 INTRO 里；否则保持"海报 + 延后 0.35~1s 起播"；
 4. 真机复测：`[Hitch]`/`[Perf]` 已在包里，看 INTRO→LOBBY 现在是几百毫秒。
+
+### 9.10 吸附两处修正 + 大厅切换卡顿归因（2026-11-06）
+
+**a) 剧情节点吸不到（只能吸到心形）**：`Consider()` 里那条"全屏点击区不参与
+吸附"用的是 `rect.size`（canvas 单位）乘出来的面积去比 `Screen.width*height`
+（像素），单位不一致。剧情缩略图节点 rect 是 400x300（canvas 单位），被当成
+"全屏点击区"过滤掉了，心形节点 130x130 反而能过。另外节点挂在嵌套 Canvas
+上，那个 Canvas 组件可能是关的，`!canvas.isActiveAndEnabled` 也把它们挡了。
+
+改成：节点候选跳过尺寸过滤 + 不再要求 canvas 组件激活。实测：
+
+```
+[PadSnap] dir=(1.00,0.00) → (320,240) target=Node_10100   ← 缩略图节点，之前必 miss
+```
+
+顺带修了诊断日志的两个 bug：`[PadSnapDiag]` 原来插在节点循环**之前**（所以
+永远打印 miss）、并且和 `[PadSnap]` 共用限流字段（互相顶掉）。现在分开限流、
+放在循环之后，并输出 `hit=True/False`。
+
+**b) 大厅左下入口按钮吸附不准**：`Button_Album(56,64)/Ranking(122,61)/
+Achievement(191,61)/Special(259,61)` 的根矩形都是 200x200 且互相重叠（间距
+66px），吸到"根矩形中心"就落到邻居身上。`NormalizeEntryHitArea` 本来给它们
+建了按图标+文字算的 `HitArea`，吸附改成优先用 HitArea 的中心：
+
+```
+[PadSnap] dir=(-1.00,0.00) → (32,41) score=537 target=Button_Album   ← 图标中心
+```
+
+**c) INTRO→LOBBY 的 4s 卡顿归因**：给 `[Hitch]` 加了 `phase=`（`PerfProbe.Phase`
+由各模块设置），容器实测：
+
+```
+[Hitch] 960ms  @14.5s phase=lobby      unity=158.8MB   ← Show() 本身只有 26~41ms
+[Hitch] 5806ms @20.3s phase=lobby-video-bind            ← _bgPlayer.clip = clip（解码器绑定）
+[Hitch] 204ms  @21.0s phase=lobby-video-play
+```
+
+即容器里的大头是 **VideoPlayer 绑定 clip**（Cedar 会话建立），不是 prefab、
+不是 BGM（BGM 已在 §9.9 改异步）、也不是 bundle（预载后 bundle=0ms）。
+
+**改动**：
+
+1. `LobbyPreload`：INTRO 播放 1.5s 后就开始把 LOBBY 视频 bundle+clip 读进来
+   （`AssetBundle.LoadFromFileAsync`，掌机上是真实文件，比 UnityWebRequest
+   的整包解压回调快一个数量级），切大厅时直接命中缓存：`video bundle=0ms clip=0ms`。
+2. `LobbyWarmup`（`conf/lobby_warmup.on`）：INTRO 期间把大厅 SetActive 两帧、
+   `CanvasGroup.alpha=0`，把 UGUI/TMP/粒子材质**首绘**的编译成本提前付掉。
+   掌机现象是"背景先出来、按钮 4s 后才出现"，对应首绘那次长帧；预热后这次
+   长帧会挪到 INTRO 播放期间。
+
+真机复测方法：`conf/lobby_warmup.on` 存在=预热开，删掉=预热关，重启游戏对比
+`[Hitch]` 里 `phase=lobby` 与 `phase=lobby-warmup` 的毫秒数。
