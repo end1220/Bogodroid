@@ -866,3 +866,13 @@ Achievement(191,61)/Special(259,61)` 的根矩形都是 200x200 且互相重叠�
 
 真机复测方法：`conf/lobby_warmup.on` 存在=预热开，删掉=预热关，重启游戏对比
 `[Hitch]` 里 `phase=lobby` 与 `phase=lobby-warmup` 的毫秒数。
+
+**d) INTRO 去掉 splash（2026-11-06）**：原版流程是
+`Splash_Logo → Splash_Warning → Video_Intro`（各 1.2s/1.5s 自动推进）。
+掌机版直接在 `UIIntroView.Show()` 里 `SetPhase(Video_Intro)`，进界面就开播：
+
+```
+[UIIntro] 播放 INTRO → file:///.../INTRO.mp4     ← 紧跟 prefab 创建，无 splash
+```
+
+Logo/Warning 两个根节点仍然保留在 prefab 里（不再激活），点整层/A 键跳过逻辑不变。
