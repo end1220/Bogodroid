@@ -239,3 +239,20 @@ git checkout fc4cb51 -- Assets/FiveHearts/Scripts/UI/UILobbyView.cs Assets/FiveH
 - 大厅首帧 `unity=158~184MB`；两路视频通道同时存在时会涨到 184MB，1GB 机器余量约 400MB。
 - 相册回放（`AlbumPlay`）在容器里没走通（点卡片无响应），`StoryVideoFit` 的相册路径未验证。
 - 真机 `[Perf]` 稳态约 45~56fps；容器稳态 5~17fps。
+
+---
+
+## 7. 会话结束时的代码基线（重要）
+
+2026-11-09 会话结束时，已把本轮**未生效的实验性改动全部回退**，代码基线为：
+
+- 游戏侧提交 `9c9e48d`（在 `a0e0166` 之上）：
+  - `UILobbyView.cs` / `GameBootstrap.cs` 恢复到 `fc4cb51` —— 即"大厅自建播放器 + 视频包
+    LoadFromFileAsync + 起播延迟 0.35s"，也就是用户确认过"**视频可见、只是卡 4 秒**"的状态；
+  - `UIStoryScreen.cs` 里运行时对齐（`CoFitStoryUi`）的调用已注释掉，剧情 UI 回到 prefab 原始布局。
+- 因此新会话接手时：
+  - 大厅那 4 秒定格**仍在**，但不会再出现黑屏/更差的表现；
+  - 剧情 UI 顶栏仍偏内，需要从 prefab 侧改（见 §4 B）；
+  - `LoadFromFileAsync`、BGM 异步、吸附修正、INTRO 去 splash、剧情铺满这些**保留**。
+- 若要回到更早的稳定点：`git checkout 317e360 -- Assets/FiveHearts/Scripts`（仍是自建播放器版本）。
+- stage 目录已同步到该基线（`sync_apk.py`），掌机未推送（会话结束时掌机已关机）。
