@@ -39,7 +39,7 @@ tapxy 95 215; sleep 3           # 第 1 章
 tapxy 320 240                   # 播放
 for i in $(seq 1 60); do grep -aq 'OnVideoPrepared name=1_' "$DIAG" 2>/dev/null && break; sleep 0.5; done
 sleep 4; shot 01-video
-tapxy 320 240; sleep 2; shot 02-ui-on
+tapxy 320 240; sleep 7; shot 02-ui-on
 send "btn dpleft down"; sleep 0.5; send "btn dpleft up"; sleep 1
 tapxy 320 240; sleep 2; shot 03-toggled
 echo "--- PadSnapDiag"

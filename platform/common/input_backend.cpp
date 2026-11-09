@@ -987,6 +987,14 @@ void InputBackend::runEventLoop()
     std::vector<PendingUdpTap> udp_taps;
     float udp_touch_x = 0.0f, udp_touch_y = 0.0f;
     bool udp_touch_active = false;
+    // 拖拽：drag x1 y1 x2 y2 [steps] [ms] —— 章节地图这类要拖的界面用它
+    struct UdpDrag {
+        bool active = false;
+        float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        int steps = 16, done = 0;
+        Uint32 t0 = 0, dur = 600;
+    };
+    UdpDrag udp_drag;
 
     auto udpTick = [&]() {
         if (udp_fd >= 0) {
@@ -1060,6 +1068,26 @@ void InputBackend::runEventLoop()
                         udp_touch_active = false;
                     }
                     BD_LOG("UDP", "touch %s %.0f,%.0f", op.c_str(), x, y);
+                } else if (cmd == "drag") {
+                    float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+                    iss >> x1 >> y1 >> x2 >> y2;
+                    int steps = 16;
+                    int ms = 600;
+                    iss >> steps >> ms;
+                    if (steps < 2) steps = 2;
+                    if (ms < 60) ms = 60;
+                    const float dw = (float)bd_device_display_width();
+                    const float dh = (float)bd_device_display_height();
+                    udp_drag.active = true;
+                    udp_drag.x1 = x1; udp_drag.y1 = y1;
+                    udp_drag.x2 = x2; udp_drag.y2 = y2;
+                    udp_drag.steps = steps;
+                    udp_drag.done = 0;
+                    udp_drag.t0 = SDL_GetTicks();
+                    udp_drag.dur = (Uint32)ms;
+                    injectTouch(0, x1, y1, dw, dh, true, "udp-drag");
+                    BD_LOG("UDP", "drag %.0f,%.0f -> %.0f,%.0f steps=%d ms=%d",
+                           x1, y1, x2, y2, steps, ms);
                 } else if (cmd == "mark") {
                     std::string tag;
                     std::getline(iss, tag);
@@ -1078,6 +1106,29 @@ void InputBackend::runEventLoop()
                 } else {
                     ++it;
                 }
+            }
+        }
+        if (udp_drag.active) {
+            const float dw = (float)bd_device_display_width();
+            const float dh = (float)bd_device_display_height();
+            Uint32 now = SDL_GetTicks();
+            float p = udp_drag.dur == 0 ? 1.0f
+                    : (float)(now - udp_drag.t0) / (float)udp_drag.dur;
+            if (p > 1.0f) p = 1.0f;
+            int want = (int)(p * (float)udp_drag.steps);
+            while (udp_drag.done < want) {
+                udp_drag.done++;
+                float k = (float)udp_drag.done / (float)udp_drag.steps;
+                injectTouch(0,
+                            udp_drag.x1 + (udp_drag.x2 - udp_drag.x1) * k,
+                            udp_drag.y1 + (udp_drag.y2 - udp_drag.y1) * k,
+                            dw, dh, true, "udp-drag");
+            }
+            if (p >= 1.0f) {
+                injectTouch(0, udp_drag.x2, udp_drag.y2, dw, dh, false, "udp-drag");
+                BD_LOG("UDP", "drag done %.0f,%.0f -> %.0f,%.0f",
+                       udp_drag.x1, udp_drag.y1, udp_drag.x2, udp_drag.y2);
+                udp_drag.active = false;
             }
         }
     };

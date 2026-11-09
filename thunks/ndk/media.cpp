@@ -295,6 +295,9 @@ struct AMediaCodec {
     std::map<size_t, CodecOutput> outstanding;
     std::mutex mutex;
     std::condition_variable ready;
+    // Consecutive empty polls, for poll_wait()'s spin backoff.
+    int input_empty_polls{};
+    int output_empty_polls{};
     std::thread decode_worker;
     bool worker_stop{};
     size_t next_output_index{};
@@ -1445,11 +1448,27 @@ ABI_ATTR media_status_t AMediaCodec_flush(AMediaCodec* codec) {
 // Measured on the H700 with a 720p30 clip that carries bgm/voice/sfx: 4 tracks
 // -> 7.9 fps, the same clip trimmed to 2 tracks -> 28.3 fps.
 //
-// A zero timeout now means a zero wait - the caller gets TRY_AGAIN immediately
+// So a zero timeout means a zero wait - the caller gets TRY_AGAIN immediately
 // and decides when to come back. A real timeout is honoured, capped at 100 ms.
-std::chrono::microseconds poll_wait(int64_t timeout_us) {
-    if (timeout_us <= 0) return std::chrono::microseconds(0);
-    return std::chrono::microseconds(std::min<int64_t>(timeout_us, 100000));
+//
+// The counter is the compromise: a codec whose next frame depends on a packet
+// the guest has not fed yet would otherwise spin a whole core while Unity's
+// player loop waits for the frame deadline. After POLL_BACKOFF_AFTER empty polls
+// in a row the poll costs POLL_BACKOFF_WAIT instead - 200 us is an order of
+// magnitude below a 30 fps frame (33 ms), so the frame budget stays intact while
+// the spin stops.
+constexpr int POLL_BACKOFF_AFTER = 8;
+constexpr std::chrono::microseconds POLL_BACKOFF_WAIT(200);
+
+std::chrono::microseconds poll_wait(int64_t timeout_us, int* empty_polls) {
+    if (timeout_us > 0)
+        return std::chrono::microseconds(std::min<int64_t>(timeout_us, 100000));
+    if (*empty_polls < POLL_BACKOFF_AFTER) {
+        ++*empty_polls;
+        return std::chrono::microseconds(0);
+    }
+    *empty_polls = 0;
+    return POLL_BACKOFF_WAIT;
 }
 
 ABI_ATTR ssize_t AMediaCodec_dequeueInputBuffer(
@@ -1473,7 +1492,7 @@ ABI_ATTR ssize_t AMediaCodec_dequeueInputBuffer(
     auto available = [&] {
         return !codec->started || codec->free_input_slots() > 0;
     };
-    auto wait = poll_wait(timeout_us);
+    auto wait = poll_wait(timeout_us, &codec->input_empty_polls);
     if (!available())
         codec->ready.wait_for(lock, wait, available);
     if (!codec->started) {
@@ -1495,6 +1514,7 @@ ABI_ATTR ssize_t AMediaCodec_dequeueInputBuffer(
         ++codec->input_try_again;
         return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
     }
+    codec->input_empty_polls = 0;
     ++codec->input_dequeues;
     return slot;
 }
@@ -1525,7 +1545,12 @@ ABI_ATTR media_status_t AMediaCodec_queueInputBuffer(
     // Audio retains the synchronous path. It is not connected to the
     // SurfaceTexture bridge, and Unity frequently creates tiny probe codecs
     // whose lifetime is shorter than the cost of starting another thread.
-    if (!codec->async_decode) {        AVPacket packet{};
+    if (flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
+        BD_LOG("MEDIA", "codec %s queueInputBuffer EOS (pts=%lld)",
+               mime_for_codec(codec->codec_id),
+               (long long)presentation_time_us);
+    if (!codec->async_decode) {
+        AVPacket packet{};
         AVPacket* packet_ptr = nullptr;
         if (!(flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)) {
             av_init_packet(&packet);
@@ -1596,7 +1621,7 @@ ABI_ATTR ssize_t AMediaCodec_dequeueOutputBuffer(
         return !codec->started || codec->format_changed ||
                !codec->pending.empty();
     };
-    auto wait = poll_wait(timeout_us);
+    auto wait = poll_wait(timeout_us, &codec->output_empty_polls);
     if (codec->pending.empty())
         codec->ready.wait_for(lock, wait, available);
     if (codec->format_changed) {
@@ -1607,8 +1632,12 @@ ABI_ATTR ssize_t AMediaCodec_dequeueOutputBuffer(
         ++codec->output_try_again;
         return AMEDIACODEC_INFO_TRY_AGAIN_LATER;
     }
+    codec->output_empty_polls = 0;
     CodecOutput output = std::move(codec->pending.front());
     codec->pending.pop_front();
+    if (output.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
+        BD_LOG("MEDIA", "codec %s handed output EOS to guest (pts=%lld)",
+               mime_for_codec(codec->codec_id), (long long)output.pts);
     codec->ready.notify_all();
     info->offset = 0;
     info->size = output.bytes.size();
