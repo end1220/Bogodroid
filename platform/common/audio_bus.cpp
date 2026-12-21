@@ -4,6 +4,7 @@
 // See platform/common/audio_bus.h for why this exists at all.
 
 #include "audio_bus.h"
+#include "audio_probe.h"
 #include "sys_volume.h"
 #include "logging.h"
 
@@ -201,6 +202,11 @@ size_t bd_audio_bus_pump(SDL_AudioDeviceID dev)
     size_t written = 0;
     for (int guard = 0; guard < 64; guard++) {
         const uint32_t queued = SDL_GetQueuedAudioSize(dev);
+#ifdef BD_ENABLE_LOG
+        if (!guard && bd_audio_probe::enabled())
+            BD_LOG("AP", "queue %lld %u %u %zu %llu", bd_audio_probe::now(), queued, target,
+                   fmod.q.size(), (unsigned long long)fmod.dropped);
+#endif
         if (queued >= target)
             break;
 
@@ -241,8 +247,10 @@ size_t bd_audio_bus_pump(SDL_AudioDeviceID dev)
         if (take_w)
             wwise.q.erase(wwise.q.begin(), wwise.q.begin() + take_w);
 
-        if (SDL_QueueAudio(dev, g_scratch.data(), (Uint32)(n * sizeof(int16_t))) != 0)
+        if (SDL_QueueAudio(dev, g_scratch.data(), (Uint32)(n * sizeof(int16_t))) != 0) {
+            BD_LOG("AUDIO", "SDL_QueueAudio failed: %s", SDL_GetError());
             break;
+        }
         written += n * sizeof(int16_t);
     }
 

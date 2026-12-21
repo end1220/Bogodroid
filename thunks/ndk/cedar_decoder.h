@@ -1,9 +1,9 @@
-// cedar_decoder.h - Allwinner CedarC (VPU) H.264 decoder for the H700 port.
+// cedar_decoder.h - Allwinner CedarC (VPU) H.264 decoder for H700 and TrimUI.
 //
 // The loader must not link against libcedarc: the libraries are shipped next to
 // the executable in `libs/` and are only present on the handheld. Everything is
 // therefore resolved with dlopen/dlsym at runtime; when the libraries are
-// missing, available() stays false and the caller falls back to refusing video.
+// missing, available() stays false and the caller uses FFmpeg.
 //
 // The CedarC API is a pull model: the decoder owns a ring buffer that we fill
 // with Annex-B data (RequestVideoStreamBuffer / SubmitVideoStreamData), we pump
@@ -33,6 +33,8 @@ struct Picture {
     int left_offset{};
     int64_t pts_us{};
     bool bt709{};
+    bool auto_matrix{};
+    bool full_range{};
 };
 
 using PictureSink = std::function<void(const Picture&)>;
@@ -53,6 +55,8 @@ public:
     // `extradata` is the H.264 AVCDecoderConfigurationRecord (avcC) from the
     // container. It supplies SPS/PPS, which are injected ahead of every IDR.
     bool open(const uint8_t* extradata, int extradata_size, int width, int height);
+    // Discard queued frames after a seek. False asks the caller to reopen.
+    bool reset();
     void close();
     bool is_open() const { return handle_ != nullptr; }
 
@@ -64,12 +68,13 @@ public:
 
 private:
     int pump(int end_of_stream, const PictureSink& sink);
-    void submit(const uint8_t* data, int size, int64_t pts_us);
+    bool submit(const uint8_t* data, int size, int64_t pts_us);
 
     void** handle_{};          // libcedarc's VideoDecoder is a void**
     std::vector<uint8_t> csd_; // Annex-B SPS/PPS
     std::vector<uint8_t> avcc_scratch_;
     bool initialized_{};
+    int in_flight_{};
     int width_{};
     int height_{};
 };

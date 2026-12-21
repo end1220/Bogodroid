@@ -11,6 +11,9 @@
 
 ## 当前结论（先看）
 
+TrimUI 1.0.6 的固件硬解、单游戏启动设置及复测见[第 11 节](#trimui-cedar)。
+大厅首次加载停顿和剧情多轨配音卡顿修复见[第 12 节](#trimui-audio)。
+
 **已可用**：游戏可启动；视频可见且颜色正常；`yuv_gpu` 已把 I420→RGBA 从 CPU
 移到 GLES；异步 decode worker 已上机，720p 高复杂度 intro 从同步基线 12–15fps
 升到 20.6–21.0fps，后续 clip 可到 29–31fps。上机默认改为**中间态日志**
@@ -478,8 +481,8 @@ viewport 与 attachment 脱钩 → 画面裁切。且 `glTexStorage2D` 不可变
 
 **修复**（`thunks/ndk/media.cpp`，`poll_wait()`）：
 
-- `timeout<=0` 不再等待，立即返回 `TRY_AGAIN_LATER`（NDK 语义本来就是不阻塞）；
-  `timeout>0` 仍按原样等待，上限 100 ms。
+- 当时移除了固定的 1 ms 下限，`timeout>0` 仍按原样等待，上限 100 ms。
+  后续版本引入了空轮询退避，TrimUI 多音轨的零超时修正见第 12 节。
 - 修复后同一条 4 轨视频：`publish 30.0 fps`、`swap 53~55 fps`、音频仍实时推送
   （`fmod pushed` ≈ 99k 样本/秒）。
 - 代价：播放期间主线程基本占满 1 个核（`unityloader` ≈ 94%），整机仍约 75% idle。
@@ -884,3 +887,185 @@ Logo/Warning 两个根节点仍然保留在 prefab 里（不再激活），点�
 大厅 4 秒定格、剧情 UI 贴边两个问题**本次未解决**，后续接手请看
 [`FIVEHEARTS_遗留问题交接.md`](./FIVEHEARTS_遗留问题交接.md)：里面有现象、设备/容器实测数据、
 每次实验的否定证据、容器测试陷阱，以及建议的下一步（含可直接回退的提交号）。
+
+<a id="trimui-cedar"></a>
+
+## 11. TrimUI 1.0.6 的 FiveHearts（2026-12-19）
+
+该端口附带的 H700 CedarC 依赖 glibc 2.34，设备为 2.33。固件提供了另一套
+CedarC，`VConfig` 长 208 字节，像素格式、帧缓冲数和 memops 偏移为
+48、76、136。两套 ABI 不能混用。保持 `unity.toml` 的 `path = "yuv_gpu"`，
+由 VPU 解码 H.264，CPU 按 stride 和裁剪范围打包 I420，GLES 色转。
+
+仅在本游戏的 TrimUI 版 `Roms/PORTS/FiveHearts.sh` 中，将添加
+`$GAMEDIR/libs` 的库搜索路径设置段替换为下面的内容，保留其余 PortMaster、
+手柄映射和 ALSA 初始化。未知版本或库指纹不符时走 FFmpeg。
+
+```sh
+# FiveHearts on TrimUI 1.0.6. Keep the H700 libs/ out of the dynamic
+# linker's search path, including for indirect CedarC dependencies.
+export LD_LIBRARY_PATH="/usr/trimui/lib:/mnt/SDCARD/System/lib"
+export BD_CEDAR_TRIMUI=0
+if [ "$(cat /etc/version 2>/dev/null)" = 1.0.6 ] && [ -c /dev/cedar_dev ] &&
+   [ -r /usr/lib/libawh264.so ] &&
+   sha256sum /usr/lib/libvdecoder.so 2>/dev/null | grep -q '^351cc5a88f0caf64ebc2f665f651a3fd337b8326782ec4cc4c9b43df8492a3f2 '; then
+  export BD_CEDAR_TRIMUI=1
+fi
+```
+
+`BD_CEDAR_TRIMUI` 未设置时保留 H700 私有库和 AddVDPlugin 路径。
+设为 1 时只显式打开固件的 libvdecoder 和 libawh264，通过 CedarPluginVDInit
+注册 H.264。不要把 `BD_CEDAR_LIBS` 指向系统库目录。调试软解时将上述变量
+`BD_CEDAR_TRIMUI` 固定为 0。恢复旧版时一并恢复旧启动脚本和 unityloader。
+
+保留玩家原来的电源设置。本机通过 PORTS 的 `default.sh` 默认进入省电档
+（最高 816 MHz），无需写入单游戏配置。该档位下，正式版片头 11.05 秒样本中
+进程 CPU 从旧版软解约 217% 降至 127%（单核 100%），Cedar 中断增加 331 次，
+ALSA 硬件指针推进 11.04 秒。希望缩短大厅加载时间时，可在菜单中手选
+Balanced（平衡模式），验证后可切回原档位。
+
+验证时检查进程 maps 中的 `/usr/lib/libvdecoder.so`、`/usr/lib/libawh264.so`、
+`/dev/cedar_dev` 文件描述符和 `cedar_dev` 中断增量。单看 VE 时钟计数不可靠，
+TERM 快速退出后该计数可能保持 1。帧率取带日志版的 `[BD-VIDEO] publish`，
+不要把 GPU 中断当作帧率。片头包中 INTRO.mp4 为 1280×720、30 fps、BT.709
+有限范围，完整解码 1843 帧，末帧 PTS 为 61400000 µs。游戏会自动转入大厅，
+诊断版省电档片头实测 29.9–30.1 fps。第一次加载大厅仍有 Unity 长帧，
+诊断版省电档约 8 秒，平衡档约 4 秒。大厅视频结束后 flush 使用
+ResetVideoDecoder 复用引擎，平衡档诊断版回绕窗口 29.0 fps，随后约 30 fps。
+正式版关闭 publish 日志。省电档下观察到大厅视频读指针从 14682916 回到
+2101936 后继续推进，回绕前后画面正常，ALSA 指针和 Cedar 中断持续增长。
+固件销毁解码器会打印 `CdcIonFree errno:22`，需同时检查 ION 占用和 fd
+是否跨循环增长。该次回绕期间警告未增加，fd 保持 53 个，sys_user 堆
+orphaned 总量保持 14585856 字节。前次退出游戏后该计数归零，Cedar 中断
+停止，VE 时钟计数保持 1，下一次启动仍可正常硬解。
+
+<a id="trimui-audio"></a>
+
+## 12. TrimUI 1.0.6 待查问题（2026-12-19）
+
+### 首次进入大厅时画面停住
+
+正式版 `conf/diag_trace.log` 记录了两次 `phase=lobby` 长帧。省电档自然播完片头后为
+7828 ms，另一次跳过片头后为 10600 ms。后一次大厅 Show 用时 32 ms，
+BGM 异步就绪用时 338 ms，长帧结束后才开始背景视频的 Prepare（551 ms）。
+排查时优先拆分 Show 结束到首次绘制完成之间的耗时。大厅背景视频关闭音轨，
+音乐由游戏另播。大厅长帧和下述剧情音频问题分别跟踪。
+
+### 画面流畅时偶尔听到人声卡顿
+
+最近一次正式版在 17:47:45.655 记录 `VideoStarted name=1_03_0_0`（第一章节点
+10300）。以此为起点，约 1.90、7.09、13.18、16.00 秒处分别记录了 264、432、
+177、264 ms 的 Unity 长帧。此时阶段标签仍是 `lobby-video-play`，归属片段要按
+`StoryTrace` 判断。上述时间是日志相对时间，听到卡顿的具体时刻尚未确认。
+
+- 掌机与本地同名 bundle 的 SHA-256 一致。离线解码音乐、人声、音效三条
+  48 kHz 双声道 AAC 均成功，每轨 2860 包，PTS 步进均为 1024 个采样，
+  去除起始预填充后各 60.992 秒。原人声在四个对应时间窗都有信号。
+- 此次 `log.txt` 没有 ALSA underrun。此前平衡档诊断版片头曾有两次，
+  发生在另一轮测试。正式版缺少逐轨输出和混音队列记录，尚不能确定是
+  Unity 供音间断、混音后缺样还是设备输出异常。
+- 复测优先对齐同一片段的听感时间、`[Hitch]` 和音频事件。按音轨记录
+  `AMediaCodec_dequeueOutputBuffer` 输出间隔、PTS 和样本数，在
+  `FMODAudioDevice::runAudio` 记录混音调用间隔、耗时和补充前 SDL 队列最低值，
+  同时核对 ALSA 欠载。现有 `[BD-AUDIO]` 是补充后的低频快照，不能排除短时断流。
+  仅凭长帧超过 SDL 队列目标 75 ms 无法判定欠载，混音运行在独立线程。
+
+### 2026-12-21 剧情配音隔离回放
+
+TrimUI 1.0.6 上将同哈希的 `1_03_0_0.bundle` 复制到临时目录作为
+`intro.bundle`，沿用正式配置、游戏库、Cedar 和 GLES。三次都从片头场景启动，
+日志、素材副本和 FMOD 录音放在 tmpfs，独立 conf/cache，未经过剧情 UI、字幕、
+存档和 SD 读片。每档一次，记录的是诊断版，未做扬声器录音。
+
+以下窗口从第 2 轨首次输出到首次交付 PTS ≥ 50 秒。静音只统计首尾非零块
+之间的连续全零 FMOD 块，每块 1024 帧，约 21.33 ms。原三轨离线合成按同样
+块长检查，仅开头 28 块全零。表中 publish 是整轮 120 帧日志窗口的中位数。
+
+| CPU 档 / SDL 目标 | publish fps | 交付耗时 | 静音段 | 合计 | 最长 | SDL 补充前最低余量 |
+|---|---:|---:|---:|---:|---:|---:|
+| 省电 816 MHz / 75 ms | 26.5 | 56.435 s | 71 | 3.285 s | 149.3 ms | 53.67 ms |
+| 省电 816 MHz / 150 ms | 26.6 | 56.318 s | 73 | 2.880 s | 106.7 ms | 128.67 ms |
+| 临时平衡 1200–1800 MHz / 75 ms | 28.8 | 51.656 s | 16 | 0.811 s | 128.0 ms | 53.67 ms |
+
+- 在整个解码区间，省电两次每轨分别交付 2680、2700 包。除开头两包 PTS
+  都是 0，之后各轨无断点。三轨解码单次最长 1.78、1.44 ms，人声交付
+  间隔最长 352.87、311.17 ms。FMOD 调用最长 5.26、2.28 ms，SDL 未观察到
+  空队列、推送失败或环形缓冲丢样。48 kHz 双声道经 ALSA 输出到 96 kHz
+  设备，约每秒抓一次 status，播放中各轮只有一个 RUNNING trigger，日志无
+  underrun。两轮省电退出时各见一次 XRUN，分别晚于最后一次混音 53.70、
+  35.24 ms。低频快照本身不能排除全部瞬时欠载。
+- 上表的每段静音结束前 50 ms 内都交付过人声包。将原人声和 FMOD 混音
+  按 100 ms 窗口对齐，原音轨第 1.4 到 50.0 秒之间在混音中额外延长
+  6.229、6.165、1.557 秒。这个量包含未完全静音的时序变化，不等于静音总长，
+  也不能当作相对画面的音画偏移。
+- 断续已存在于 FMOD 交给音频总线的 PCM 中，增加 SDL 目标深度仍频繁复现。
+  视频 publish 低于 30 fps 时，三轨同步成批交付且媒体时间推进偏慢。平衡档
+  缓解但未消除。视频输出队列多次达到 6 帧上限，单凭队列满或长帧无法
+  确定阻塞点。下方对照实验分别验证了音频空等待和视频输入限制的影响。
+
+**复测方式**　仅 RelWithDebInfo + `BD_ENABLE_LOG=ON`，显式指定
+`JNIVM_ENABLE_RETURN_NON_ZERO=OFF`。设置 `BD_AUDIO_PROBE=1`、
+`BD_AUDIO_QUEUE_MS=75`（对照 150），可选 `BD_AUDIO_PROBE_PCM` 指向独占
+新文件 `fmod.pcm`，最多录 120 秒。每次仅一个播放实例，录音和 stderr 都写
+入独立内存目录，记录启动时实际的 `SDL_AUDIODRIVER` 到 log.txt。将该 PCM
+子设备的 `/proc/asound/card*/pcm*p/sub*/status` 顺序采集到 status.txt。
+分析时三文件同目录，`--until` 仅限定 PCM 统计，其他计数覆盖整个解码区间
+或日志。波形比对需 NumPy、SciPy 和原人声 48 kHz 双声道 S16LE 裸 PCM。
+
+```sh
+python tools/audio_probe.py --alsa --pcm --track 2 --until 50 run/log.txt
+python tools/audio_match.py --track 2 voice.pcm run/fmod.pcm
+python -B -m unittest discover -s tools/tests -p test_audio_probe.py -v
+```
+
+### 2026-12-21 多轨 AAC 空轮询修复
+
+在同一个临时版本中分别测试原路径、仅跳过同步音频零超时等待、再放宽视频
+输入限制、再跳过视频输入的零时长等待。各运行 32 秒，仍为省电档和 75 ms。
+原路径约 20.7 秒的播放中有 23 段整块静音，视频提交约 26.2 fps。一次状态
+快照中每条音轨已等待 14525 次，三轨等待耗时累计约 4.01 秒。Unity 在同一
+循环中轮询所有轨道，同步 AAC 需要下一次输入才能产生更多输出。原路径会
+调用 `wait_for(0)`，连续空轮询还会触发 200 µs 退避，等待时间逐轨累积。
+
+仅跳过同步音频空等待就达到 30.0 fps，三组实验均无片中整块静音。视频
+输出队列仍会满，因此保留四个输入槽、六帧输出上限和原视频退避。
+`thunks/ndk/media.cpp` 从 extractor 传递多音轨标记，仅在
+`BD_CEDAR_TRIMUI=1`、多音轨源、AAC、输出队列为空、`timeout_us == 0`
+时跳过等待。保留格式变化、EOS 和有超时的等待。单音轨、H700 和普通软解
+启动路径保持原策略。回归测试见 `tools/tests/test_media_audio_poll.cpp`。
+
+实际补丁在上述隔离环境中完整复测。首轮三轨各 2860 包，首轮 1820 次
+视频提交均速 30.00 fps，片尾由游戏重新准备播放器。第 2 轨交付到 50 秒
+用时 49.576 秒，片中整块静音从 71 段降到 0，SDL 最低余量 53.67 ms，
+未见 ALSA 欠载。原人声第 1.4 秒与 59.7 秒的匹配延迟相同。诊断探针
+`[BD-AP] present` 记录送往视频桥的时刻及 PTS，同 PTS 的 FMOD 混音时刻
+相对提交中位数约晚 173 ms，未见持续扩大。两者都在最终设备输出之前，
+不能据此推算扬声器和屏幕的实际延迟。回绕处有 1.28 秒静音，含片头原有
+静音和播放器重新准备，单次匹配前需按回绕拆分日志及录音。
+
+### 正式版 SD 卡回放对照
+
+2026-12-21 在同一台 TrimUI 上按旧版、新版顺序各跑 76 秒，省电档
+816 MHz、SDL 默认 75 ms。用 SD 卡上同哈希的 `1_03_0_0.bundle` 副本
+代替临时片头，两版均关闭日志探针。仅在隔离进程中通过 `LD_PRELOAD`
+记录送入 `SDL_QueueAudio` 的 48 kHz 双声道 S16 PCM、入队前余量和返回值。
+正式启动脚本无旁录。以第一个非零采样为起点，统计其后 50 秒内连续至少
+1024 帧双声道全零的区间。这个窗口与上方诊断版按 PTS 划分的窗口不同。
+
+| 指标 | 旧版 | 修复版 |
+|---|---:|---:|
+| 片中全零区间 | 97 段，合计 4.381 s | 0 段 |
+| 原人声 1.4 到 50.0 秒在输出中额外延长 | 4.907 s | 0 s |
+| 启动 3 秒后入队前最低余量 | 53.67 ms | 53.67 ms |
+| SDL 推送失败 / 观测到的 ALSA XRUN | 0 / 0 | 0 / 0 |
+| 进程 CPU（约第 15–62 秒，单核为 100%） | 111.4% | 129.2% |
+
+修复版首轮从起声到回绕前约 59.88 秒，片中没有上述全零区间。用原人声
+48 kHz 波形按 100 ms 窗匹配，298 个相关系数至少 0.8 的窗口（首尾在
+1.4 和 59.7 秒）相对首窗的偏移均小于 5 ms。回绕仍有约 1.26 秒静音。
+旧版和修复版分别观察到 2 和 4 次视频解码初始化，`CdcIonFree` 的
+`errno:22` 警告分别为 78 和 156 条。新版本已进入下一轮，退出回菜单后
+VE 的 `enable_cnt` 仍为 1。长期循环资源占用和实际剧情 UI 负载尚未量化。
+
+本次音频修复仅替换 FiveHearts 的 `unityloader`。部署后用户在真机上
+确认剧情配音卡顿已解决。若需回退，在游戏退出后还原原版同名文件即可。

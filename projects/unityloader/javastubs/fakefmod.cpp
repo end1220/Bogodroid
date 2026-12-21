@@ -2,6 +2,7 @@
 #include "../globals.h" 
 #include "android.h"
 #include "audio_bus.h"
+#include "audio_probe.h"
 #include "logging.h"
 #include "sys_volume.h"
 #include <SDL2/SDL.h>
@@ -138,6 +139,12 @@ void FMODAudioDevice::runAudio() {
 
     const size_t buffer_samples = mAudioBuffer.size() / sizeof(int16_t);
     const size_t low_water = std::max<size_t>(buffer_samples / 2, 1);
+#ifdef BD_ENABLE_LOG
+    bd_audio_probe::Capture capture(have.freq, have.channels);
+    if (bd_audio_probe::enabled())
+        BD_LOG("AP", "device %lld %d %u %u", bd_audio_probe::now(), have.freq,
+               unsigned(have.channels), unsigned(have.samples));
+#endif
 
     while (mRunning.load()) {
         // Unity's mixer only advances while fmodProcess() is called, and on
@@ -148,7 +155,18 @@ void FMODAudioDevice::runAudio() {
         // happens to own the device: skipping it is exactly what made the
         // opening movie silent.
         if (bd_audio_bus_available(BD_AUDIO_OWNER_FMOD) < low_water) {
-            local_fmodProcess();
+#ifdef BD_ENABLE_LOG
+            const auto begin = bd_audio_probe::enabled() ? bd_audio_probe::now() : 0;
+#endif
+            const int result = local_fmodProcess();
+            (void)result;
+#ifdef BD_ENABLE_LOG
+            if (bd_audio_probe::enabled()) {
+                const auto end = bd_audio_probe::now();
+                BD_LOG("AP", "mix %lld %lld %zu %d", end, end - begin, mAudioBuffer.size(), result);
+                capture.write(mAudioBuffer.data(), mAudioBuffer.size());
+            }
+#endif
             if (buffer_samples)
                 bd_audio_bus_push(BD_AUDIO_OWNER_FMOD,
                                   reinterpret_cast<const int16_t*>(mAudioBuffer.data()),

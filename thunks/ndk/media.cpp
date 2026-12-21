@@ -2,6 +2,7 @@
 #include "bd_video.h"
 #include "cedar_decoder.h"
 #include "logging.h"
+#include "audio_probe.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -229,6 +230,10 @@ struct AMediaFormat {
     // temporary. Rebuilt on each call.
     std::string text;
     AVCodecParameters* codecpar{};
+    bool multiple_audio_tracks{};
+#ifdef BD_ENABLE_LOG
+    int source_track{-1};
+#endif
 
     ~AMediaFormat() {
         avcodec_parameters_free(&codecpar);
@@ -269,6 +274,9 @@ struct AMediaExtractor {
 };
 
 struct AMediaCodec {
+#ifdef BD_ENABLE_LOG
+    int source_track{-1};
+#endif
     AVCodecID codec_id{AV_CODEC_ID_NONE};    const AVCodec* decoder{};
     AVCodecContext* context{};
     SwsContext* sws{};
@@ -308,6 +316,7 @@ struct AMediaCodec {
     // audio codecs; spawning threads for those adds churn without helping the
     // VideoPlayer render path this bridge is intended to unblock.
     bool async_decode{};
+    bool immediate_audio_poll{};
     // Unity's AndroidVideoMedia attaches a Surface (from its SurfaceTexture) to
     // the decoder. The I420 we decode in its place has to be published to the
     // video texture by hand - see javastubs/bd_video.h.
@@ -485,7 +494,10 @@ struct AMediaCodec {
         output.height = height;
         output.color_matrix = picture.bt709 ? bd_video::ColorMatrix::BT709
                                             : bd_video::ColorMatrix::BT601;
-        output.color_range = bd_video::ColorRange::Limited;
+        if (picture.auto_matrix)
+            output.color_matrix = video_color_matrix(context->colorspace);
+        output.color_range = picture.full_range ? bd_video::ColorRange::Full
+                                               : bd_video::ColorRange::Limited;
         return true;
     }
 
@@ -603,6 +615,33 @@ struct AMediaCodec {
         }
     }
 
+    bool open_software() {
+        cedar.reset();
+        cedar_enabled = false;
+        int result = avcodec_open2(context, decoder, nullptr);
+        if (result < 0) {
+            char error[AV_ERROR_MAX_STRING_SIZE]{};
+            av_strerror(result, error, sizeof(error));
+            BD_LOG("MEDIA", "codec start failed: %s (%d)", error, result);
+            return false;
+        }
+        BD_LOG("MEDIA", "codec started type=%d", context->codec_type);
+        return true;
+    }
+
+    bool open_backend() {
+        if (cedar_enabled) {
+            cedar = std::make_unique<cedar::Decoder>();
+            if (cedar->open(context->extradata, context->extradata_size,
+                            context->width, context->height)) {
+                BD_LOG("MEDIA", "codec started (cedar) %dx%d", context->width, context->height);
+                return true;
+            }
+            BD_LOG("MEDIA", "cedar open failed, falling back to FFmpeg");
+        }
+        return open_software();
+    }
+
     void decode_loop()
     {
         BD_LOG("MEDIA", "decode worker started tid=%d",
@@ -627,26 +666,30 @@ struct AMediaCodec {
                 (input_packet.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
             if (cedar) {
                 const int64_t cedar_start = monotonic_us();
+                const auto sink = [this](const cedar::Picture& picture) {
+                    on_cedar_picture(picture);
+                };
                 if (end_of_stream) {
-                    cedar->flush([this](const cedar::Picture& picture) {
-                        on_cedar_picture(picture);
-                    });
-                } else {
-                    cedar->feed_avcc(
-                        input_packet.storage.data(), input_packet.packet_size,
-                        input_packet.pts, [this](const cedar::Picture& picture) {
-                            on_cedar_picture(picture);
-                        });
+                    cedar->flush(sink);
+                    push_eos(input_packet.pts);
+                    continue;
                 }
-                {
+                if (cedar->feed_avcc(input_packet.storage.data(), input_packet.packet_size,
+                                     input_packet.pts, sink)) {
                     const int64_t send_cost = monotonic_us() - cedar_start;
                     std::lock_guard<std::mutex> lock(mutex);
                     send_us += static_cast<uint64_t>(send_cost);
                     ++send_samples;
+                    continue;
                 }
-                if (end_of_stream)
+                // Retry this same packet in software. On a mid-GOP failure,
+                // FFmpeg can resynchronize at the next keyframe.
+                BD_LOG("MEDIA", "cedar feed failed at pts=%lld, falling back to FFmpeg",
+                       static_cast<long long>(input_packet.pts));
+                if (!open_software()) {
                     push_eos(input_packet.pts);
-                continue;
+                    break;
+                }
             }
 
             AVPacket packet{};
@@ -1050,6 +1093,17 @@ ABI_ATTR AMediaFormat* AMediaExtractor_getTrackFormat(
     AVStream* stream = extractor->format->streams[index];
     AVCodecParameters* par = stream->codecpar;
     auto* format = new AMediaFormat;
+#ifdef BD_ENABLE_LOG
+    format->source_track = static_cast<int>(index);
+#endif
+    if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
+        auto** streams = extractor->format->streams;
+        format->multiple_audio_tracks = std::any_of(
+            streams, streams + extractor->format->nb_streams,
+            [stream](const AVStream* other) {
+                return other != stream && other->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+            });
+    }
     format->codecpar = avcodec_parameters_alloc();
     avcodec_parameters_copy(format->codecpar, par);
     format->strings["mime"] = mime_for_codec(par->codec_id);
@@ -1329,6 +1383,9 @@ ABI_ATTR media_status_t AMediaCodec_configure(
     (void)flags;
     if (!codec || !format || !codec->decoder) return AMEDIA_ERROR_UNKNOWN;
     codec->surface_mode = window != nullptr;
+#ifdef BD_ENABLE_LOG
+    codec->source_track = format->source_track;
+#endif
     codec->context = avcodec_alloc_context3(codec->decoder);
     if (!codec->context) return AMEDIA_ERROR_UNKNOWN;
     if (format->codecpar &&
@@ -1337,6 +1394,9 @@ ABI_ATTR media_status_t AMediaCodec_configure(
     codec->context->pkt_timebase = AVRational{1, 1000000};
     // Video decodes on a worker; audio stays synchronous (see queueInputBuffer).
     codec->async_decode = codec->context->codec_type == AVMEDIA_TYPE_VIDEO;
+    const char* trimui = std::getenv("BD_CEDAR_TRIMUI");
+    codec->immediate_audio_poll = format->multiple_audio_tracks &&
+        codec->codec_id == AV_CODEC_ID_AAC && trimui && std::strcmp(trimui, "1") == 0;
     // Every video on the handheld is H.264; when the VPU libraries are next to
     // the executable, that decoder replaces FFmpeg entirely.
     codec->cedar_enabled = codec->codec_id == AV_CODEC_ID_H264 &&
@@ -1369,28 +1429,8 @@ ABI_ATTR media_status_t AMediaCodec_configure(
 ABI_ATTR media_status_t AMediaCodec_start(AMediaCodec* codec) {
     if (!codec || !codec->context)
         return AMEDIA_ERROR_UNKNOWN;
-    if (codec->cedar_enabled) {
-        codec->cedar = std::make_unique<cedar::Decoder>();
-        if (!codec->cedar->open(codec->context->extradata,
-                                codec->context->extradata_size,
-                                codec->context->width, codec->context->height)) {
-            BD_LOG("MEDIA", "cedar decoder open failed, video cannot play");
-            codec->cedar.reset();
-            codec->cedar_enabled = false;
-            return AMEDIA_ERROR_UNKNOWN;
-        }
-        BD_LOG("MEDIA", "codec started (cedar) %dx%d", codec->context->width,
-               codec->context->height);
-    } else {
-        int result = avcodec_open2(codec->context, codec->decoder, nullptr);
-        if (result < 0) {
-            char error[AV_ERROR_MAX_STRING_SIZE]{};
-            av_strerror(result, error, sizeof(error));
-            BD_LOG("MEDIA", "codec start failed: %s (%d)", error, result);
-            return AMEDIA_ERROR_UNKNOWN;
-        }
-        BD_LOG("MEDIA", "codec started type=%d", codec->context->codec_type);
-    }
+    if (!codec->open_backend())
+        return AMEDIA_ERROR_UNKNOWN;
     {
         std::lock_guard<std::mutex> lock(codec->mutex);
         codec->started = true;
@@ -1427,11 +1467,13 @@ ABI_ATTR media_status_t AMediaCodec_flush(AMediaCodec* codec) {
     if (codec->async_decode)
         codec->stop_worker();
     if (codec->cedar) {
-        // CedarC has no flush: rebuild the engine, which is ~3 ms.
-        codec->cedar->close();
-        codec->cedar->open(codec->context->extradata,
-                           codec->context->extradata_size,
-                           codec->context->width, codec->context->height);
+        // Unity may flush repeatedly at a loop boundary. Reuse TrimUI's
+        // engine and ION buffers, keeping the H700 reopen path intact.
+        if (!codec->cedar->reset()) {
+            codec->cedar.reset();
+            if (!codec->open_backend())
+                return AMEDIA_ERROR_UNKNOWN;
+        }
     } else {
         avcodec_flush_buffers(codec->context);
     }
@@ -1550,6 +1592,9 @@ ABI_ATTR media_status_t AMediaCodec_queueInputBuffer(
                mime_for_codec(codec->codec_id),
                (long long)presentation_time_us);
     if (!codec->async_decode) {
+#ifdef BD_ENABLE_LOG
+        const auto begin = bd_audio_probe::enabled() ? bd_audio_probe::now() : 0;
+#endif
         AVPacket packet{};
         AVPacket* packet_ptr = nullptr;
         if (!(flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)) {
@@ -1577,6 +1622,13 @@ ABI_ATTR media_status_t AMediaCodec_queueInputBuffer(
             return AMEDIA_ERROR_UNKNOWN;
         }
         codec->drain();
+#ifdef BD_ENABLE_LOG
+        if (bd_audio_probe::enabled() && packet_ptr) {
+            const auto end = bd_audio_probe::now();
+            BD_LOG("AP", "decode %lld %p %d %lld %lld", end, (void*)codec,
+                   codec->source_track, (long long)presentation_time_us, end - begin);
+        }
+#endif
         if (flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
             CodecOutput eos;
             eos.index = codec->next_output_index++;
@@ -1621,9 +1673,13 @@ ABI_ATTR ssize_t AMediaCodec_dequeueOutputBuffer(
         return !codec->started || codec->format_changed ||
                !codec->pending.empty();
     };
-    auto wait = poll_wait(timeout_us, &codec->output_empty_polls);
-    if (codec->pending.empty())
+    // Unity polls all tracks from the same loop. Synchronous AAC cannot
+    // produce more output until that loop feeds the next packet. Even
+    // wait_for(0) can sleep on a futex, once per track per empty pass.
+    if (codec->pending.empty() && !(codec->immediate_audio_poll && timeout_us == 0)) {
+        auto wait = poll_wait(timeout_us, &codec->output_empty_polls);
         codec->ready.wait_for(lock, wait, available);
+    }
     if (codec->format_changed) {
         codec->format_changed = false;
         return AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED;
@@ -1642,6 +1698,11 @@ ABI_ATTR ssize_t AMediaCodec_dequeueOutputBuffer(
     info->offset = 0;
     info->size = output.bytes.size();
     info->presentationTimeUs = output.pts;
+#ifdef BD_ENABLE_LOG
+    if (!codec->async_decode && !output.bytes.empty() && bd_audio_probe::enabled())
+        BD_LOG("AP", "out %lld %p %d %lld %zu", bd_audio_probe::now(), (void*)codec,
+               codec->source_track, (long long)output.pts, output.bytes.size());
+#endif
     info->flags = output.flags;
     size_t index = output.index;
     codec->last_output_pts = output.pts;
@@ -1720,6 +1781,10 @@ ABI_ATTR media_status_t AMediaCodec_releaseOutputBuffer(
     if (calls <= 3)
         BD_LOG("MEDIA", "releaseOutputBuffer #%zu index=%zu render=%d surface=%d",
                calls, index, (int)render, (int)codec->surface_mode);
+#ifdef BD_ENABLE_LOG
+    if (!frame.empty() && bd_audio_probe::enabled())
+        BD_LOG("AP", "present %lld %lld", bd_audio_probe::now(), (long long)pts);
+#endif
     if (!frame.empty())
         bd_video::submit_i420(frame.data(), bytes, width, height, pts,
                               color_matrix, color_range);
