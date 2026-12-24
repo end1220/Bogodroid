@@ -8,6 +8,19 @@
 
 ---
 
+## Windows 从空环境恢复 ARM64 开发容器
+
+启动 Docker Desktop 的 Linux 引擎，在仓库根目录用 PowerShell 7 执行。先检查 `tomlplusplus/vendor/json.hpp` 是否存在，缺失时执行 `git submodule update --init tomlplusplus`。
+
+```powershell
+pwsh -File .\scripts\arm64-dev.ps1 -Smoke
+```
+
+- [arm64-dev.ps1](scripts/arm64-dev.ps1) 在本机缺少镜像时用 [Dockerfile.arm64-dev](Dockerfile.arm64-dev) 和空构建上下文创建 `dropbeak-gles-dev:local`。该镜像同时包含编译依赖、FFmpeg、Xvfb 和 Mesa。已有同名镜像时直接复用。Docker Desktop 继续管理镜像和容器层的存储位置。
+- 脚本创建或启动 `GlES_Dev`，只同步编译所需的源码到容器副本，宿主的 `build-arm64-dev/obj` 挂载到 `/workspace/Bogodroid/build-anbernic-rel`。默认 12 路编译，内存紧张时可传 `-Jobs 4`。产物为日志档 `build-arm64-dev/obj/unityloader`，不传 `-Smoke` 则只构建并检查 ELF。同步会覆盖同名源码，不会自动移除容器中已从宿主删除的源文件。仅在宿主编辑源码。
+- `-Smoke` 复用同一镜像，启动独立的临时运行容器。默认游戏目录为同级仓库 `../LinuxArmPorts/fivehearts_port_stage/FiveHearts`，可以用 `-GameRoot` 指定其他目录。只读挂载 `gamedata` 和 `conf/FiveHearts/AssetBundles`，为每次运行创建独立存档、缓存、日志和截图。此命令使用现有游戏数据，不会打包 Unity 工程。
+- [arm64-smoke.sh](scripts/fivehearts/arm64-smoke.sh) 在容器内通过回环 UDP 模拟 A 跳开场、右上吸附设置、A 打开设置和 B 返回。用 640×480 虚拟屏幕截图检查非纯色、设置页返回前后的变化，并检查日志。90 秒后 `timeout` 结束仍在运行的 loader，`unityloader exit=124` 符合预期。最终以脚本退出码 0 和 `build-arm64-dev/run-*/result.txt` 中的 `PASS ARM64 FiveHearts` 为准。容器采用 dummy 音频与软件渲染，真机音画、帧率和按键映射仍需上机验收。
+
 ## 0. 链路与基线
 
 ```

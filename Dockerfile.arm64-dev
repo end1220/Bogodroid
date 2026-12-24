@@ -1,0 +1,17 @@
+# Build and run unityloader in one native ARM64 userspace under Docker Desktop.
+# Build with --platform linux/arm64 and an empty context (see BUILD-DOCKER.md).
+FROM ubuntu:20.04
+RUN test "$(dpkg --print-architecture)" = arm64 \
+ && printf '%s\n' \
+    'deb http://ports.ubuntu.com/ubuntu-ports focal main universe' \
+    'deb http://ports.ubuntu.com/ubuntu-ports focal-updates main universe' \
+    'deb http://ports.ubuntu.com/ubuntu-ports focal-security main universe' > /etc/apt/sources.list \
+ && apt-get -o Acquire::Retries=3 update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+    ca-certificates cmake g++ ninja-build pkg-config file make \
+    libbsd-dev libmd-dev zlib1g-dev libsdl2-dev libgles2-mesa-dev libegl1-mesa-dev \
+    libavformat-dev libavcodec-dev libavutil-dev libswresample-dev libswscale-dev \
+    xvfb x11-utils xdotool imagemagick procps libgl1-mesa-dri libglx-mesa0 libegl1-mesa \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /workspace/Bogodroid
+CMD ["sleep", "infinity"]
