@@ -934,10 +934,64 @@ TERM 快速退出后该计数可能保持 1。帧率取带日志版的 `[BD-VIDE
 ResetVideoDecoder 复用引擎，平衡档诊断版回绕窗口 29.0 fps，随后约 30 fps。
 正式版关闭 publish 日志。省电档下观察到大厅视频读指针从 14682916 回到
 2101936 后继续推进，回绕前后画面正常，ALSA 指针和 Cedar 中断持续增长。
-固件销毁解码器会打印 `CdcIonFree errno:22`，需同时检查 ION 占用和 fd
+固件分配缓冲时也会打印 `CdcIonFree errno:22`，需同时检查 ION 占用和 fd
 是否跨循环增长。该次回绕期间警告未增加，fd 保持 53 个，sys_user 堆
 orphaned 总量保持 14585856 字节。前次退出游戏后该计数归零，Cedar 中断
 停止，VE 时钟计数保持 1，下一次启动仍可正常硬解。
+
+### FiveHearts 和 FiveHearts2 的 ION 探测日志过滤（2026-12-24）
+
+TrimUI 1.0.6 的 `libcdc_base.so` 使用 `CdcIonFree(fd, 0)` 探测旧式 ION
+接口。探测和实际释放失败可能打印完全相同的文本。两款游戏分别加载
+下列过滤器，保持固件、解码接口和原始返回值不变。在 ARM64 开发
+容器内从仓库根目录编译，产物分别放到各自的 `unityloader` 同目录。
+
+```sh
+gcc -O2 -Wall -Wextra -Werror -fPIC -shared -fno-omit-frame-pointer -fno-builtin \
+  -Wl,-z,defs -s scripts/fivehearts/trimui_cedar_log.c -ldl -o /tmp/trimui_cedar_log.so
+```
+
+在上述固件选择完成后，只替换 `FiveHearts.sh` 和 `FiveHearts2.sh` 中执行程序的那一行，
+保留下方的 `ec=$?` 和 PortMaster 退出处理。过滤器只随该命令加载。
+
+```sh
+# TrimUI 1.0.6: suppress only CdcIonIsLegacy's handle-zero EINVAL.
+cedar_filter="$GAMEDIR/trimui_cedar_log.so"
+if [ "$BD_CEDAR_TRIMUI" = 1 ] && [ "${BD_CEDAR_LOG_RAW:-0}" = 0 ] &&
+   [ -z "${LD_PRELOAD:-}" ] && [ -r "$cedar_filter" ] &&
+   [ /usr/lib64/libcdc_base.so -ef /usr/lib/libcdc_base.so ] &&
+   sha256sum /usr/lib/libcdc_base.so 2>/dev/null | grep -q '^1e1dae1553638ee49c17bad00c25b6e5e4d749804a37067f3351524f35d1b2dc '; then
+  LD_PRELOAD="$cedar_filter" "$program" "$config" >> "$log_file" 2>&1
+else
+  "$program" "$config" >> "$log_file" 2>&1
+fi
+```
+
+上述库的 AArch64 调用位置和格式串偏移固定。仅当 `CdcIonIsLegacy`
+调用 `CdcIonFree` 且输出完整匹配第 265 行的 `ret -1 errno:22` 时省略。
+升级固件后不要直接替换哈希。重新核对函数、栈帧与格式，无法核实时
+保留原日志。设置 `BD_CEDAR_LOG_RAW=1` 可停用过滤。恢复原启动脚本并
+删除该游戏的 `trimui_cedar_log.so` 即可回退。
+
+单独编译 `gcc -O2 -fno-builtin tools/tests/test_trimui_cedar_log.c -ldl -o /tmp/logtest`。
+在已核对固件的掌机上分别测试直接加载和经 `/usr/lib/libvdecoder.so`
+间接加载。在与过滤库同目录的临时测试目录运行下列命令。
+
+```sh
+set -e
+for lib in /usr/lib/libcdc_base.so /usr/lib/libvdecoder.so; do
+    ./logtest "$lib" > plain.log 2>&1
+    LD_PRELOAD="$PWD/trimui_cedar_log.so" ./logtest "$lib" > filtered.log 2>&1
+    test "$(grep -c 'errno:22' plain.log)" = 40
+    test "$(grep -c 'errno:22' filtered.log)" = 1
+    awk '/^BEGIN probes$/{p=1;print;next} /^END probes$/{p=0} !p{print}' plain.log > expected.log
+    cmp expected.log filtered.log
+done
+```
+
+两条路径实测均消除 39 条探测输出，保留同文的直接释放失败、探测
+`errno:9` 和普通错误。独立 720p30 H.264 样片两组均输出 90 帧，逐帧
+PTS 和 Y/U/V 采样校验值一致，除 39 条探测外其余日志逐字相同。
 
 <a id="trimui-audio"></a>
 
