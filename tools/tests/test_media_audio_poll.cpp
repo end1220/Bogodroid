@@ -7,6 +7,7 @@
 //   tools/tests/test_media_audio_poll.cpp thunks/ndk/ffmpeg_optional.cpp
 //   thunks/ndk/cedar_decoder.cpp -ldl -pthread -o /tmp/testpoll
 // /tmp/testpoll single.mp4 multiple.mp4
+// Repeat with -DBD_IMMEDIATE_MULTITRACK_AAC for the H700 build.
 #include "../../thunks/ndk/media.cpp"
 #include <cassert>
 
@@ -50,8 +51,13 @@ static void check(const char* path, const char* trimui, bool immediate)
 int main(int argc, char** argv)
 {
     assert(argc == 3);
+    check(argv[1], nullptr, false);
     check(argv[1], "1", false);
+#ifdef BD_IMMEDIATE_MULTITRACK_AAC
+    check(argv[2], nullptr, true);
+#else
     check(argv[2], nullptr, false);
+#endif
     check(argv[2], "0", false);
     check(argv[2], "1", true);
 }

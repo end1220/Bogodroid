@@ -1069,3 +1069,18 @@ VE 的 `enable_cnt` 仍为 1。长期循环资源占用和实际剧情 UI 负载
 
 本次音频修复仅替换 FiveHearts 的 `unityloader`。部署后用户在真机上
 确认剧情配音卡顿已解决。若需回退，在游戏退出后还原原版同名文件即可。
+
+### Anbernic H700 多轨音频适配
+
+H700 的 FiveHearts 使用独立的 Release 构建目录，按 `BUILD-DOCKER.md`
+的正式版命令增加 `-DBD_IMMEDIATE_MULTITRACK_AAC=ON`。此选项默认关闭。
+沿用原启动脚本，保留 `FiveHearts/libs` 在 `LD_LIBRARY_PATH` 首位，
+**不设置** `BD_CEDAR_TRIMUI`。这样可只启用同步多轨 AAC 的零超时轮询
+修复，视频仍用 H700 私有库及 AddVDPlugin。显式设置
+`BD_CEDAR_TRIMUI=0` 仍会禁用这两项。只需替换 `unityloader`。
+
+H700（glibc 2.35）独立测试通过单轨和双轨 AAC 轮询、正超时、EOS 和
+flush 检查。合成 720p30 H.264 短片送入 90 帧，基线 `05a9a72` 和新版
+均返回 88 帧，末帧 PTS 为 2.900 秒，时间戳递增。独立程序仅加载私有库
+再从 main 返回也会在退出时崩溃。按游戏的 `_exit` 路径结束则正常。
+这项检查未覆盖完整游戏或实际剧情听感。

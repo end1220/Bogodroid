@@ -236,6 +236,11 @@ if(CMAKE_PROJECT_NAME STREQUAL "unityloader")
     add_subdirectory(projects/unityloader/plugins EXCLUDE_FROM_ALL)
 endif()
 
+option(BD_IMMEDIATE_MULTITRACK_AAC "Skip zero-timeout waits for synchronous multi-track AAC without requiring TrimUI Cedar" OFF)
+if(BD_IMMEDIATE_MULTITRACK_AAC)
+    target_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE BD_IMMEDIATE_MULTITRACK_AAC)
+endif()
+
 # MobGe's AssetLocator/AssetReader are Oddmar-specific Java helpers, not
 # Android platform stubs. The preferred path is the oddmar_assetlocator plugin;
 # this option remains as a source-compatible transition switch for older

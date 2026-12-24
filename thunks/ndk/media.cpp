@@ -1395,8 +1395,15 @@ ABI_ATTR media_status_t AMediaCodec_configure(
     // Video decodes on a worker; audio stays synchronous (see queueInputBuffer).
     codec->async_decode = codec->context->codec_type == AVMEDIA_TYPE_VIDEO;
     const char* trimui = std::getenv("BD_CEDAR_TRIMUI");
+    // A dedicated H700 build can opt into the same AAC scheduling without
+    // selecting the incompatible TrimUI video ABI. Keep an explicit "0" off.
+#ifdef BD_IMMEDIATE_MULTITRACK_AAC
+    const bool immediate_poll = !trimui || std::strcmp(trimui, "1") == 0;
+#else
+    const bool immediate_poll = trimui && std::strcmp(trimui, "1") == 0;
+#endif
     codec->immediate_audio_poll = format->multiple_audio_tracks &&
-        codec->codec_id == AV_CODEC_ID_AAC && trimui && std::strcmp(trimui, "1") == 0;
+        codec->codec_id == AV_CODEC_ID_AAC && immediate_poll;
     // Every video on the handheld is H.264; when the VPU libraries are next to
     // the executable, that decoder replaces FFmpeg entirely.
     codec->cedar_enabled = codec->codec_id == AV_CODEC_ID_H264 &&
