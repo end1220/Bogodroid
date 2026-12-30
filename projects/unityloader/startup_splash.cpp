@@ -11,6 +11,7 @@
 #include <chrono>
 #include <memory>
 #include <cstring>
+#include <cmath>
 #include <dlfcn.h>
 #include <link.h>
 
@@ -21,17 +22,59 @@ extern EGLDisplay eglGetDisplay_impl(NativeDisplayType);
 namespace {
 std::string image_path;
 std::atomic<bool> scene_ready{false};
+std::atomic<bool> swap_fallback{false};
 bool visible = false;
 GLuint texture = 0, program = 0, vao = 0;
 int image_w = 0, image_h = 0;
 int frame_count = 1, frame_ms = 0;
 Uint32 animation_started = 0;
 bool video_mode = false;
+bool embedded = false;
+bool priming_movie = false;
 Uint32 minimum_visible_ms = 0;
+constexpr Uint32 movie_delay_ms = 1200;
+// Offset from the last priming swap. Zero until the first visible movie draw.
+std::atomic<Uint32> movie_start_offset{0};
+constexpr Uint32 movie_minimum_ms = 3000;
+constexpr Uint32 fade_start_ms = 6000;
+constexpr Uint32 fade_duration_ms = 1000;
 
+constexpr float movie_brightness(Uint32 elapsed) {
+    if (elapsed <= fade_start_ms) return 1.0f;
+    if (elapsed >= fade_start_ms + fade_duration_ms) return 0.0f;
+    return 1.0f - float(elapsed - fade_start_ms) / fade_duration_ms;
+}
+
+bool minimum_elapsed(Uint32 age) {
+    const Uint32 start = embedded ? movie_start_offset.load(std::memory_order_relaxed) : 0;
+    if (embedded && !start) return false;
+    return age >= start + minimum_visible_ms;
+}
+
+// Only called on Unity's context. Swaps can start before nativeRender
+// returns, so keep the window covered while the host resolves the counter.
 bool can_dismiss() {
-    return scene_ready.load(std::memory_order_acquire) &&
-        SDL_GetTicks() - animation_started >= minimum_visible_ms;
+    const Uint32 elapsed = SDL_GetTicks() - animation_started;
+    if (!minimum_elapsed(elapsed)) return false;
+    if (scene_ready.load(std::memory_order_acquire)) return true;
+    if (!embedded || !swap_fallback.load(std::memory_order_acquire)) return false;
+    // Mono and stripped players may lack Time.frameCount. Ignore isolated
+    // setup clears and bound the wait for scenes using Unity's splash colour.
+    static const Uint32 first_swap = elapsed;
+    if (elapsed - first_swap >= 5000) return true;
+    GLfloat clear[4];
+    glad_glGetFloatv(GL_COLOR_CLEAR_VALUE, clear);
+    const auto matches = [&](float r, float g, float b) {
+        return std::abs(clear[0]-r) < .0002f && std::abs(clear[1]-g) < .0002f &&
+               std::abs(clear[2]-b) < .0002f;
+    };
+    const bool unity = matches(.01681f, .01370f, .01444f) ||
+                       matches(35.f/255, 31.f/255, 32.f/255);
+    if (unity && elapsed == first_swap)
+        bd_startup::mark("holding embedded movie over Unity splash");
+    static unsigned scene_swaps = 0;
+    scene_swaps = unity ? 0 : scene_swaps + 1;
+    return scene_swaps >= 3;
 }
 float height_fraction = 1.0f;
 std::unique_ptr<StartupVideo> video;
@@ -86,12 +129,11 @@ GLuint compile(GLenum type, const char* source) {
     return shader;
 }
 
-void release() {
+void release_gl() {
     if (texture) glad_glDeleteTextures(1, &texture);
     if (program) glad_glDeleteProgram(program);
     if (vao) glad_glDeleteVertexArrays(1, &vao);
     texture = program = vao = 0;
-    visible = false;
 }
 
 bool start_background() {
@@ -161,6 +203,12 @@ bool start_background() {
             const auto tick_started = std::chrono::steady_clock::now();
             bd_startup_draw();
             SDL_GL_SwapWindow(sdl_win);
+            // Leave the black front buffer in place. Keep the guest on its
+            // pbuffer until can_dismiss() allows the window handoff.
+            if (embedded && !video) {
+                bd_startup::mark("embedded movie faded to black");
+                break;
+            }
             const int current = frame_count > 1 && frame_ms > 0
                 ? int((SDL_GetTicks() - animation_started) / frame_ms) % frame_count : 0;
             if (current != previous) {
@@ -173,7 +221,7 @@ bool start_background() {
             // device to 18-28 presents/s even for a 31.2fps startup video.
             std::this_thread::sleep_until(tick_started + std::chrono::milliseconds(16));
         }
-        release();
+        release_gl();
         video.reset();
         SDL_GL_MakeCurrent(sdl_win, nullptr);
     });
@@ -207,21 +255,29 @@ int bd_startup_set_animation(const char* path, int count, int interval_ms) {
 int bd_startup_set_video(const char* path, float fraction) {
     if (!(fraction > 0 && fraction <= 1) || !bd_startup_set_image(path)) return 0;
     video_mode = true;
-    minimum_visible_ms = 3000;
+    minimum_visible_ms = movie_minimum_ms;
     height_fraction = fraction;
     return 1;
 }
 
 void bd_startup_scene_ready() { scene_ready.store(true, std::memory_order_release); }
 
+void bd_startup_use_swap_fallback() {
+    bd_startup::mark("Unity frame counter unavailable; using swap fallback");
+    swap_fallback.store(true, std::memory_order_release);
+}
+
 void bd_startup_wait_before_resume() {
     if (!visible || !minimum_visible_ms) return;
+    // The worker can keep presenting while Unity initializes on the pbuffer.
+    // Without it, the main thread must pump the movie before nativeResume.
+    if (embedded && background) return;
     const bool fallback = !background;
     SDL_GLContext previous = SDL_GL_GetCurrentContext();
     SDL_Window* previous_window = SDL_GL_GetCurrentWindow();
     if (fallback && SDL_GL_MakeCurrent(sdl_win, sdl_ctx) != 0) return;
     bd_startup::mark("waiting for splash minimum before Unity resume");
-    while (SDL_GetTicks() - animation_started < minimum_visible_ms) {
+    while (!minimum_elapsed(SDL_GetTicks() - animation_started)) {
         if (fallback) {
             bd_startup_draw();
             SDL_GL_SwapWindow(sdl_win);
@@ -232,8 +288,10 @@ void bd_startup_wait_before_resume() {
     bd_startup::mark("splash minimum complete; Unity may resume");
 }
 
-void bd_startup_show() {
-    if (image_path.empty()) return;
+bool bd_startup_show() {
+    embedded = image_path.empty();
+    if (embedded) video_mode = true;
+    const char* label = embedded ? "<embedded>" : image_path.c_str();
     bd_startup::Scope elapsed("startup image prepare/show");
     SDL_Surface* rgba = nullptr;
     if (video_mode) {
@@ -241,20 +299,22 @@ void bd_startup_show() {
         // libGL after those DSOs can exhaust the dynamic static-TLS reserve.
         eglGetDisplay_impl(0);
         video = std::make_unique<StartupVideo>();
-        if (!video->open(image_path.c_str())) {
-            BD_LOG("SPLASH", "video prepare failed: %s", image_path.c_str());
+        if (!video->open(embedded ? nullptr : image_path.c_str())) {
+            BD_LOG("SPLASH", "video prepare failed: %s", label);
             video.reset();
-            return;
+            SDL_GL_MakeCurrent(sdl_win, nullptr);
+            return false;
         }
+        if (embedded) minimum_visible_ms = movie_minimum_ms;
     } else {
         SDL_Surface* loaded = SDL_LoadBMP(image_path.c_str());
         if (!loaded) {
             BD_LOG("SPLASH", "load failed %s: %s", image_path.c_str(), SDL_GetError());
-            return;
+            return false;
         }
         rgba = SDL_ConvertSurfaceFormat(loaded, SDL_PIXELFORMAT_RGBA32, 0);
         SDL_FreeSurface(loaded);
-        if (!rgba) return;
+        if (!rgba) return false;
     }
     // Create the window before loading Android libraries. Animated boot uses
     // isolated contexts, then hands this same window to Unity without a wait.
@@ -264,8 +324,9 @@ void bd_startup_show() {
         "uv=vec2(p.x,1.0-p.y);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
     const char* fs = "#version 300 es\nprecision mediump float;"
         "in vec2 uv; uniform sampler2D image; uniform float frameOffset;"
-        "uniform float frameScale; out vec4 color;"
-        "void main(){color=texture(image,vec2(frameOffset+uv.x*frameScale,uv.y));}";
+        "uniform float frameScale; uniform float brightness; out vec4 color;"
+        "void main(){color=texture(image,vec2(frameOffset+uv.x*frameScale,uv.y));"
+        "color.rgb*=brightness;}";
     GLuint vertex = compile(GL_VERTEX_SHADER, vs), fragment = compile(GL_FRAGMENT_SHADER, fs);
     if (vertex && fragment) {
         program = glad_glCreateProgram();
@@ -306,17 +367,21 @@ void bd_startup_show() {
         glad_glBindTexture(GL_TEXTURE_2D, binding);
         glad_glGenVertexArrays(1, &vao);
         visible = true;
-        // Fill the presentation buffers so boot cannot flip back to black.
+        // Prime every buffer in black for the embedded movie. Driver warm-up
+        // must neither flash frame zero nor advance the playback clock.
+        movie_start_offset.store(0, std::memory_order_relaxed);
+        priming_movie = embedded;
         for (int i = 0; i < 3; ++i) {
             const bool drawn = bd_startup_draw();
             if (i == 0) BD_LOG("SPLASH", "initial draw=%d glerr=0x%x", drawn,
                                glad_glGetError());
             if (glad_glFinish) glad_glFinish();
             SDL_GL_SwapWindow(sdl_win);
-            if (i == 0) animation_started = SDL_GetTicks();
+            if (i == (embedded ? 2 : 0)) animation_started = SDL_GetTicks();
         }
-        bd_startup::mark("startup image visible");
-        BD_LOG("SPLASH", "shown %s %dx%d", image_path.c_str(), image_w, image_h);
+        priming_movie = false;
+        bd_startup::mark(embedded ? "embedded movie delay started" : "startup image visible");
+        BD_LOG("SPLASH", "shown %s %dx%d", label, image_w, image_h);
         if ((video_mode || (frame_count > 1 && frame_ms > 0)) && !start_background())
             BD_LOG("SPLASH", "independent animation unavailable; using game swaps");
     }
@@ -324,12 +389,14 @@ void bd_startup_show() {
     if (!visible) video.reset();
     // Unity can take this context on its render thread.
     SDL_GL_MakeCurrent(sdl_win, nullptr);
+    return embedded && visible;
 }
 
 bool bd_startup_draw() {
     if (!visible) return false;
-    if (!background && can_dismiss()) {
-        release();
+    if (!priming_movie && !background && can_dismiss()) {
+        release_gl();
+        visible = false;
         video.reset();
         bd_startup::mark("startup image dismissed; game frame ready");
         return false;
@@ -363,7 +430,23 @@ bool bd_startup_draw() {
     const int iw = int(source_w*fit), ih = int(image_h*fit);
     glad_glViewport((w-iw)/2,(h-ih)/2,iw,ih);
     glad_glBindTexture(GL_TEXTURE_2D,texture);
-    if (video && video->update(SDL_GetTicks() - animation_started)) {
+    Uint32 elapsed = SDL_GetTicks() - animation_started;
+    const bool waiting = embedded && (priming_movie || elapsed < movie_delay_ms);
+    float brightness = waiting ? 0.0f : 1.0f;
+    if (embedded && !waiting) {
+        // The single-context fallback may first draw well after the delay.
+        // Start on frame zero even then, and count the minimum from here.
+        Uint32 start = movie_start_offset.load(std::memory_order_relaxed);
+        if (!start) {
+            start = elapsed;
+            movie_start_offset.store(start, std::memory_order_relaxed);
+            bd_startup::mark("embedded movie playback started");
+        }
+        elapsed -= start;
+        brightness = movie_brightness(elapsed);
+        if (brightness == 0.0f) video.reset();
+    }
+    if (video && !waiting && video->update(elapsed)) {
         GLint unpack, row_length, skip_pixels, skip_rows, buffer;
         glad_glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);
         glad_glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
@@ -386,9 +469,9 @@ bool bd_startup_draw() {
     glad_glBindSampler(0,0);
     glad_glUseProgram(program);
     glad_glUniform1i(glad_glGetUniformLocation(program,"image"),0);
+    glad_glUniform1f(glad_glGetUniformLocation(program,"brightness"),brightness);
     const int frame = frame_ms && frame_count > 1
-        ? static_cast<int>((SDL_GetTicks() - animation_started) /
-                           static_cast<Uint32>(frame_ms)) % frame_count : 0;
+        ? static_cast<int>(elapsed / static_cast<Uint32>(frame_ms)) % frame_count : 0;
     glad_glUniform1f(glad_glGetUniformLocation(program,"frameOffset"),
                     frame_count > 1 ? static_cast<float>(frame) / frame_count : 0.0f);
     glad_glUniform1f(glad_glGetUniformLocation(program,"frameScale"),

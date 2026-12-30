@@ -1785,7 +1785,7 @@ int main(int argc, char* argv[])
     // IL2CPP defer this early phase and are loaded again below.
     plugin_host::set_jvm(&vm);
     plugin_host::load(nullptr, config_path_abs.c_str());
-    bd_startup_show();
+    const bool track_first_game_frame = bd_startup_show();
     // sdl_initialize_gles();
     { bd_startup::Scope elapsed("plugin JNI init"); plugin_host::run_jni_init(&vm); }
     { bd_startup::Scope elapsed("JNI class registration"); InitJNIBinding(&vm); }
@@ -2306,6 +2306,18 @@ int main(int argc, char* argv[])
       unityNRender.invoke(frame3.getJniEnv(), unityPlayerObj.get()); }
     BD_TIME("after first nativeRender");
 
+    // Unity presents its own splash while Time.frameCount is still zero.
+    // Query on the Unity main thread only, after internal call registration.
+    using FrameCount = int (*)();
+    FrameCount startup_frame_count = nullptr;
+    if (track_first_game_frame) {
+        using Resolve = void* (*)(const char*);
+        auto resolve = reinterpret_cast<Resolve>(so_symbol(&lil2cpp, "il2cpp_resolve_icall"));
+        if (resolve)
+            startup_frame_count = reinterpret_cast<FrameCount>(resolve("UnityEngine.Time::get_frameCount()"));
+        if (!startup_frame_count) bd_startup_use_swap_fallback();
+    }
+
     BOOT_LOG("Entering nativeRender loop...\n");
     fflush(stdout);
     fflush(stderr);
@@ -2318,6 +2330,11 @@ int main(int argc, char* argv[])
 #endif
     uint64_t native_render_frames = 1;
     while (true) {
+        if (startup_frame_count && startup_frame_count() > 0) {
+            bd_startup::mark("first Unity game frame completed");
+            bd_startup_scene_ready();
+            startup_frame_count = nullptr;
+        }
         bd_power_wait_if_requested(native_render_frames);
         bd_input_observer_begin_frame();
 #ifdef BD_ENABLE_LOG

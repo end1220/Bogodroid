@@ -11,7 +11,7 @@ extern "C" {
 #include "ffmpeg_optional.h"
 #include <algorithm>
 #include <cerrno>
-#include <cmath>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -25,6 +25,9 @@ const char* ff_error_text(int code, char (&buffer)[AV_ERROR_MAX_STRING_SIZE])
 
 struct StartupVideo::State {
     AVFormatContext* format = nullptr;
+    AVIOContext* io = nullptr;
+    std::vector<uint8_t> movie;
+    int64_t position = 0;
     AVCodecContext* codec = nullptr;
     AVFrame* frame = nullptr;
     AVFrame* selected = nullptr;
@@ -32,10 +35,11 @@ struct StartupVideo::State {
     SwsContext* sws = nullptr;
     int stream = -1;
     int width = 0, height = 0;
-    bool draining = false, pending = false, failed = false;
+    bool draining = false, pending = false, failed = false, finished = false;
     double interval = 1000.0 / 24, duration = 0, origin = 0;
     double last_pts = -1, pending_pts = 0, loop_base = 0;
     unsigned frames = 0, loops = 0;
+    unsigned converted = 0;
     std::vector<uint8_t> pixels;
 
     ~State() {
@@ -45,6 +49,53 @@ struct StartupVideo::State {
         if (selected) av_frame_free(&selected);
         if (codec) avcodec_free_context(&codec);
         if (format) avformat_close_input(&format);
+        if (io) {
+            av_freep(&io->buffer);
+            avio_context_free(&io);
+        }
+    }
+
+    static int read_movie(void* opaque, uint8_t* out, int count) {
+        auto& s = *static_cast<State*>(opaque);
+        if (count <= 0) return AVERROR(EINVAL);
+        const auto n = std::min<size_t>(count, s.movie.size() - s.position);
+        if (!n) return AVERROR_EOF;
+        std::memcpy(out, s.movie.data() + s.position, n);
+        s.position += n;
+        return static_cast<int>(n);
+    }
+
+    static int64_t seek_movie(void* opaque, int64_t offset, int whence) {
+        auto& s = *static_cast<State*>(opaque);
+        const int64_t size = s.movie.size();
+        int64_t base;
+        switch (whence & ~AVSEEK_FORCE) {
+            case AVSEEK_SIZE: return size;
+            case SEEK_SET: base = 0; break;
+            case SEEK_CUR: base = s.position; break;
+            case SEEK_END: base = size; break;
+            default: return AVERROR(EINVAL);
+        }
+        if (offset < -base || offset > size - base) return AVERROR(EINVAL);
+        s.position = base + offset;
+        return s.position;
+    }
+
+    bool prepare_movie() {
+        if (!bd_load_startup_movie(movie)) return false;
+        constexpr int capacity = 32768;
+        auto buffer = static_cast<uint8_t*>(av_malloc(capacity));
+        if (!buffer) return false;
+        io = avio_alloc_context(buffer, capacity, 0, this, read_movie, nullptr, seek_movie);
+        if (!io) {
+            av_free(buffer);
+            return false;
+        }
+        format = avformat_alloc_context();
+        if (!format) return false;
+        format->pb = io;
+        format->flags |= AVFMT_FLAG_CUSTOM_IO;
+        return true;
     }
 
     // Drain all delayed frames before seeking, including codecs with B frames.
@@ -63,6 +114,10 @@ struct StartupVideo::State {
                 return true;
             }
             if (result == AVERROR_EOF) {
+                if (io) {
+                    finished = true; // Hold the last frame until Unity takes over.
+                    return false;
+                }
                 const double length = std::max(duration, last_pts + interval);
                 if (last_pts < 0 || length <= 0) break;
                 const int64_t seek_target =
@@ -153,6 +208,7 @@ struct StartupVideo::State {
                    source->linesize[1], source->linesize[2], source->linesize[3]);
             return false;
         }
+        ++converted;
         return true;
     }
 };
@@ -161,8 +217,10 @@ StartupVideo::StartupVideo() = default;
 StartupVideo::~StartupVideo() {
     if (!state) return;
     const unsigned frames = state->frames;
+    const unsigned converted = state->converted;
     state.reset();
-    BD_LOG("SPLASH", "video resources released after %u frames (decoder, buffers, file)", frames);
+    BD_LOG("SPLASH", "video resources released after %u frames (%u converted for display)",
+           frames, converted);
 }
 
 bool StartupVideo::open(const char* path) {
@@ -172,7 +230,9 @@ bool StartupVideo::open(const char* path) {
         return false;
     }
     auto s = std::make_unique<State>();
+    if (!path && !s->prepare_movie()) return false;
     int result = avformat_open_input(&s->format, path, nullptr, nullptr);
+    if (!path) path = "<embedded>";
     if (result < 0) {
         char error[AV_ERROR_MAX_STRING_SIZE];
         BD_LOG("SPLASH", "video avformat_open_input failed path=%s rc=%d (%s)",
@@ -271,7 +331,7 @@ bool StartupVideo::open(const char* path) {
 }
 
 bool StartupVideo::update(uint32_t elapsed_ms) {
-    if (!state || state->failed) return false;
+    if (!state || state->failed || state->finished) return false;
     bool changed = false;
     // Bound catch-up work so scene handoff never waits for a whole video.
     for (int i = 0; i < 8; ++i) {

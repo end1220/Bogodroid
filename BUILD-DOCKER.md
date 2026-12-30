@@ -21,6 +21,45 @@ pwsh -File .\scripts\arm64-dev.ps1 -Smoke
 - `-Smoke` 复用同一镜像，启动独立的临时运行容器。默认游戏目录为同级仓库 `../LinuxArmPorts/fivehearts_port_stage/FiveHearts`，可以用 `-GameRoot` 指定其他目录。只读挂载 `gamedata` 和 `conf/FiveHearts/AssetBundles`，为每次运行创建独立存档、缓存、日志和截图。此命令使用现有游戏数据，不会打包 Unity 工程。
 - [arm64-smoke.sh](scripts/fivehearts/arm64-smoke.sh) 在容器内通过回环 UDP 模拟 A 跳开场、右上吸附设置、A 打开设置和 B 返回。用 640×480 虚拟屏幕截图检查非纯色、设置页返回前后的变化，并检查日志。90 秒后 `timeout` 结束仍在运行的 loader，`unityloader exit=124` 符合预期。最终以脚本退出码 0 和 `build-arm64-dev/run-*/result.txt` 中的 `PASS ARM64 FiveHearts` 为准。容器采用 dummy 音频与软件渲染，真机音画、帧率和按键映射仍需上机验收。
 
+## 内嵌启动视频
+
+`unityloader` 默认播放内嵌的 4.5 秒静音视频（640×480、16 fps），黑底等比例居中，无需 TOML 或外置视频。
+插件在早期注册的启动内容优先，例如 BrickGamePro 仍使用自己的视频和场景就绪回调。
+
+### 播放与场景交接
+
+启动层在加载 `libunity.so` 前用黑色填满显示缓冲区。预热完成后保持黑屏 1.2 秒，再从视频首帧开始计时。
+独立渲染线程可用时，Unity 在离屏缓冲区并行加载。否则主线程先播放至少 3 秒，再随游戏换帧更新。
+
+| 相对视频首帧的时间 | 游戏画面尚未就绪时的显示内容 |
+|---|---|
+| 0 至 4.5 秒 | 视频播放一次 |
+| 4.5 至 6 秒 | 保留末帧 |
+| 6 至 7 秒 | 末帧线性渐隐至黑色 |
+| 7 秒以后 | 释放解码资源，保持黑屏直到交接 |
+
+**播放满 3 秒且游戏画面就绪后立即交接**，无需等到片尾或渐隐结束。
+Unity 主线程在 `nativeRender` 返回后检查 `Time.frameCount`，计数大于零时才通知启动层交接。
+如果该接口不可用，渲染线程在最短播放时间过后检查背景清屏色，连续 3 次换帧均不同于 Unity 默认启动色即可交接。
+从首次检查起满 5 秒后，下次换帧直接交接。
+
+缺少匹配的 FFmpeg 4.2 运行库或 libavutil AES-CTR 接口、视频校验失败或首帧解码失败时，继续走 Unity 原启动流程。
+
+### 更换视频
+
+普通构建直接使用仓库中的密文和配套头文件。更换视频时，先确认输入是静音 H.264 MP4，再在仓库根目录执行以下命令。
+
+```powershell
+python -m pip install cryptography
+python scripts/pack-startup-video.py "D:\path\to\silent-h264.mp4"
+```
+
+打包脚本将随机生成的密钥与原片 SHA-256 写入 `projects/unityloader/startup_asset.h`，
+将随机初始向量和 AES-128-CTR 密文写入同目录下的 `assets/startup`。两者务必一起同步到构建容器并一起提交。
+重新构建并部署 `unityloader` 即可。原始 MP4 无需提交或复制到掌机。
+编译时密文进入 ELF 只读段，运行时在内存中解密、校验后交给 FFmpeg，无明文落盘。
+这可拦截误改或单独替换视频。密钥和摘要也在程序中，不能防止他人修改或替换整个程序。
+
 ## 0. 链路与基线
 
 ```

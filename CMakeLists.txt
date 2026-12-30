@@ -110,6 +110,11 @@ set(PROJ_SOURCE_DIR ${CMAKE_SOURCE_DIR}/projects/${CMAKE_PROJECT_NAME})
 file(GLOB_RECURSE PROJ_SOURCES ${PROJ_SOURCE_DIR}/*.c ${PROJ_SOURCE_DIR}/*.cc ${PROJ_SOURCE_DIR}/*.cpp)
 if(CMAKE_PROJECT_NAME STREQUAL "unityloader")
     list(FILTER PROJ_SOURCES EXCLUDE REGEX "/plugins/")
+    # GNU assembler .incbin keeps the movie out of C++ parsing and debug info.
+    set(STARTUP_ASSET "${PROJ_SOURCE_DIR}/assets/startup")
+    set_source_files_properties("${PROJ_SOURCE_DIR}/startup_asset.cpp" PROPERTIES
+        COMPILE_DEFINITIONS "BD_STARTUP_ASSET=\"${STARTUP_ASSET}\""
+        OBJECT_DEPENDS "${STARTUP_ASSET}")
 endif()
 
 add_executable(${CMAKE_PROJECT_NAME} 
