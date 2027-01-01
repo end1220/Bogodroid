@@ -147,6 +147,19 @@ docker exec GlES_Dev bash -lc 'cd /workspace/Bogodroid &&
 - **`cmake -S . -B` 会改写 `CMakeCache.txt`**：`build-device-release` 上一次被谁用过，cache 里就是谁的口径（实测现在 `BD_ENABLE_LOG:BOOL=ON`）。所以发版和排查**用两个目录**（`build-device-release` / `build-anbernic-rel`），别共用一个。
 - 宿主上那几个 `build-trimui-*`、`build-spacesquids-container` 是从旧容器里拿出来的，cache 里的绝对路径是 `/workspace/Bogodroid-brickgame/…` 或 `/work/…`，在现在的 `/workspace/Bogodroid` 下**无效**。要用就重配，别指望拷进去直接 `ninja`。
 
+### 2.4 MiniLoong（RK3566）硬解档：FFmpeg 6.1 头文件 + `h264_rkmpp`
+
+MiniLoong（LoongOS 1.4.0.52）固件只有 FFmpeg 6.1（`libavcodec.so.60` 等），且它的 libavcodec 带
+Rockchip MPP 的 `h264_rkmpp` 解码器。按 §2.1/§2.2 的配方额外加
+`-DBD_RKMPP=ON -DBD_FFMPEG6_INCLUDE_DIR=/opt/ffmpeg6/include` 即可：只有
+`thunks/ndk/media.cpp`、`thunks/ndk/ffmpeg_optional.cpp`、`projects/unityloader/startup_video.cpp`
+三个源文件改用 6.1 头文件，其它源文件与 H700/TrimUI 的构建不变（未加 `BD_RKMPP` 时行为完全照旧）。
+头文件来自 Ubuntu 24.04（noble）arm64 的 FFmpeg 6.1.1 dev 包（`libavcodec-dev` /
+`libavformat-dev` / `libavutil-dev` / `libswresample-dev` / `libswscale-dev`），解压 include 到
+容器里的 `/opt/ffmpeg6/include/`（下有 `libavcodec/avcodec.h` 等）。建议用独立目录
+`build-miniloong-rel`（排查）和 `build-miniloong-release`（发版）。完整命令、根因与实测见
+[`docs/FIVEHEARTS.md`](docs/FIVEHEARTS.md) §14。
+
 ---
 
 ## 3. CMake 选项

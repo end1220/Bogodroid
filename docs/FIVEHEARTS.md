@@ -14,6 +14,8 @@
 TrimUI 1.0.6 的固件硬解、单游戏启动设置及复测见[第 11 节](#trimui-cedar)。
 大厅首次加载停顿和剧情多轨配音卡顿修复见[第 12 节](#trimui-audio)。
 内嵌启动视频的版本及真机验收见[第 13 节](#trimui-startup)。
+MiniLoong 的 FFmpeg 6.1 / h264_rkmpp 视频硬解见[第 14 节](#miniloong)。
+FiveHearts2 试玩版的 MiniLoong 安装包见[第 15 节](#fivehearts2-miniloong)。
 
 **已可用**：游戏可启动；视频可见且颜色正常；`yuv_gpu` 已把 I420→RGBA 从 CPU
 移到 GLES；异步 decode worker 已上机，720p 高复杂度 intro 从同步基线 12–15fps
@@ -441,6 +443,7 @@ viewport 与 attachment 脱钩 → 画面裁切。且 `glTexStorage2D` 不可变
 | `BD_VIDEO_DUMP_FRAME=<前缀>` / `BD_VIDEO_DUMP_AT=<帧号>` | `javastubs/bd_video.cpp` | 把 `submit_i420` 的 RGBA 落成 PPM |
 | `BD_DUMP_FRAME` / `BD_DUMP_FRAME_AT` | `thunks/egl_sdl/egl_sdl.cpp` | 从 `glReadPixels` 和 `/dev/fb0` 抓帧（掌机用，容器没意义） |
 | `BD_JNI_TRACE=1` | libjnivm | 全量 JNI trace（几万行） |
+| `BD_VIDEO_DECODER=software`（或 `0`） | `thunks/ndk/ffmpeg_optional.cpp` | MiniLoong（FFmpeg 6.1 构建）强制 H.264 软件解码，做 h264_rkmpp 的 A/B |
 
 `[BD-VIDEO]` 日志本身是有界的（前若干次 + 每 N 次），热路径不会刷屏。
 
@@ -1165,3 +1168,182 @@ ARM64 容器中用 `StartupVideo` 逐毫秒推进播放时钟，160 帧均按源
 - ARM64 容器中用 `StartupVideo` 解码内嵌资源，72 帧均按预期时间输出，推进到 8 秒未循环。
 - 三个目录的正式版 SHA-256 均与构建产物一致，值为 `0a4e4d1993eec1028faea9dff96efbd6a5c5604dbb214d409c5addbaadf379d5`。
 - 部署后用户确认真机测试通过。
+
+---
+
+<a id="miniloong"></a>
+## 14. MiniLoong（RK3566 / LoongOS）视频硬解（2026-12-26）
+
+设备：MiniLoong（`/proc/device-tree/model` = `Rockchip RK3566 RK817 MINILOONG LP4X Board`），
+LoongOS 1.4.0.52，kernel 5.10.209，glibc 2.38，720×960@60 面板，显示由 weston（DRI）合成。
+端口根目录 `/mnt/sdcard/Roms/ports/FiveHearts`（不是 `/mnt/mmc/...`）。SD 卡是 vfat 且默认
+`noexec`：直接跑 `FiveHearts.sh` 会 `Permission denied` / 退出 126，先
+`mount -o remount,exec /mnt/sdcard`。这台没有 TrimUI 的 dmenu `/tmp/.next` 交接，在 weston 里
+`cd FiveHearts && nohup setsid bash ../FiveHearts.sh >/tmp/fh.log 2>&1 </dev/null &` 即可。
+
+### 14.1 现象与根因
+
+BrickGame 分支构建的 `unityloader` 部署到 FiveHearts 后：游戏 UI、静态 poster 正常，所有
+VideoPlayer 画面都是黑屏。游戏自己的诊断 `conf/diag_trace.log`：
+
+```
+22:36:01.812 [Error] [UILobby] LOBBY 播放错误: VideoPlayer cannot play clip : Assets/FiveHearts/AssetBundleSource/StoryVideos/LOBBY.mp4
+
+Cannot read file.
+```
+
+能播放的机器上 intro 会紧接着出现 `[VideoTrace] prepared channel=0 name=INTRO ... failed=False`
+和 `[StoryTrace] OnVideoPrepared`；这台完全没有 `prepared` 行。
+
+打开 `BD_ENABLE_LOG=ON` 的排查版后，`log.txt` 第一现场：
+
+```
+[BD-MEDIA] extractor new
+[BD-FFMPEG] dlopen libavutil.so.56 failed: libavutil.so.56: cannot open shared object file: No such file or directory
+[BD-FFMPEG] dlopen libswresample.so.3 failed: ...
+[BD-FFMPEG] dlopen libswscale.so.5 failed: ...
+[BD-FFMPEG] dlopen libavcodec.so.58 failed: ...
+[BD-FFMPEG] dlopen libavformat.so.58 failed: ...
+```
+
+MiniLoong 固件只带 **FFmpeg 6.1**：`libavcodec.so.60.31.102`、`libavformat.so.60.16.100`、
+`libavutil.so.58.29.100`、`libswresample.so.4.12.100`、`libswscale.so.7.5.100`
+（`/usr/bin/ffmpeg` 6.1，`--enable-rkmpp --enable-rkrga`）。`bd_ffmpeg::ensure_loaded()` 只
+dlopen 4.2 的 soname → 五个全失败 → `AMediaExtractor_new` / `AMediaCodec_createDecoderByType`
+返回 null → Unity VideoPlayer 报 `Cannot read file.` → 视频 RenderTexture 保持黑色；
+UI / poster 不走 VideoPlayer，所以照常可见。全盘 `find / -name 'libavcodec.so.58*'` 也为空。
+
+**不是 `libs/` 造成的**：把 `FiveHearts/libs` 改名 `libs.h700-disabled`（启动脚本随之不再把
+它放进 `LD_LIBRARY_PATH`，loader 也找不到 `<exe>/libs`，`/proc/<pid>/maps` 无 `libvdecoder`）
+后重试，仍是同一句 `Cannot read file.`。`libs/` 是 H700 的 CedarC 私有库，这台没有
+`/dev/cedar_dev`，对 MiniLoong 无益；修好后已把 `FiveHearts/libs.h700-disabled` 整个删除
+（FiveHearts2 安装包自始不含 `libs/`）。
+
+### 14.2 实现：FFmpeg 6.1 + Rockchip MPP `h264_rkmpp`
+
+固件的 FFmpeg 6.1 已经把 Rockchip MPP 接成 `h264_rkmpp` 解码器
+（`ffmpeg -decoders | grep h264_rkmpp`；`ffmpeg -hwaccels` 有 `rkmpp`；
+`ffmpeg -c:v h264_rkmpp -i <h264.mp4> -f null -` 本机实测可解）。
+
+- `thunks/ndk/ffmpeg_optional.cpp`：`LIBAVCODEC_VERSION_MAJOR >= 60` 时 dlopen FFmpeg 6.1 的
+  soname（`libavutil.so.58` / `libswresample.so.4` / `libswscale.so.7` /
+  `libavcodec.so.60` / `libavformat.so.60`），否则保持原来的 4.2 列表。
+- 新增 `bd_ffmpeg::preferred_video_decoder(id)`：`/dev/mpp_service` 存在且
+  `avcodec_find_decoder_by_name("h264_rkmpp")` 找得到时，H.264 返回 `h264_rkmpp`；其它 codec
+  和没有 MPP 的机器仍走 `avcodec_find_decoder(id)`。`BD_VIDEO_DECODER=software`（或 `0`）可强制
+  软件 H.264 做 A/B。
+- `thunks/ndk/media.cpp` 的 `AMediaCodec_createDecoderByType` 与
+  `projects/unityloader/startup_video.cpp` 都改用这个选择函数。
+- `h264_rkmpp` 由 MPP 硬解、经其内部 hwframe transfer 输出 NV12（`frame->format=23`）；现有
+  `append_video()` 的 sws NV12→YUV420P、`bd_video` 的 I420→GLES 色转/上传、`yuv_gpu` 配置
+  全不变，`unity.toml` 不用改。`thunks/ndk/ffmpeg_optional.h` 的 dlopen 符号表补了
+  `avcodec_find_decoder_by_name`（仍全部走 `dlsym`，不新增链接依赖）。
+- CMake 选项 `-DBD_RKMPP=ON -DBD_FFMPEG6_INCLUDE_DIR=<含 libavcodec/ 的目录>`：只给
+  `thunks/ndk/media.cpp`、`thunks/ndk/ffmpeg_optional.cpp`、
+  `projects/unityloader/startup_video.cpp` 三个源文件加 FFmpeg 6.1 头文件目录，其它构建照旧用
+  系统 FFmpeg 4.2 头文件（未加 `BD_RKMPP` 的 H700/TrimUI 构建行为不变）。
+
+容器内构建（`/opt/ffmpeg6/include` 是准备好的 FFmpeg 6.1 头文件，来源为 Ubuntu 24.04
+noble arm64 的 `libavcodec-dev` / `libavformat-dev` / `libavutil-dev` /
+`libswresample-dev` / `libswscale-dev` 6.1.1 dev 包，只取 include）：
+
+```bash
+# 排查档（RelWithDebInfo + LOG=ON，不 strip）——build-miniloong-rel
+cmake -S . -B build-miniloong-rel -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBD_ENABLE_LOG=ON -DBD_ENABLE_TRACE=OFF -DBD_ENABLE_VERBOSE=OFF -DIL2CPP_TRACE=OFF \
+  -DJNIVM_ENABLE_RETURN_NON_ZERO=OFF -DBD_RKMPP=ON -DBD_FFMPEG6_INCLUDE_DIR=/opt/ffmpeg6/include
+cmake --build build-miniloong-rel -j"$(nproc)" --target unityloader
+
+# 发版（Release + LOG 全 OFF + strip）——build-miniloong-release，配方相同只改 build dir/类型/LOG
+cmake -S . -B build-miniloong-release -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake -DCMAKE_BUILD_TYPE=Release \
+  -DBD_ENABLE_LOG=OFF -DBD_ENABLE_TRACE=OFF -DBD_ENABLE_VERBOSE=OFF -DIL2CPP_TRACE=OFF \
+  -DJNIVM_ENABLE_RETURN_NON_ZERO=OFF -DBD_RKMPP=ON -DBD_FFMPEG6_INCLUDE_DIR=/opt/ffmpeg6/include
+cmake --build build-miniloong-release -j"$(nproc)" --target unityloader
+aarch64-linux-gnu-strip build-miniloong-release/unityloader
+```
+
+### 14.3 实机验证（2026-12-26，MiniLoong 192.168.31.116）
+
+排查档（LOG=ON）启动后 `log.txt` 关键行：
+
+```
+[BD-FFMPEG] H264 decoder: h264_rkmpp (Rockchip MPP hardware)
+[BD-MEDIA] create decoder mime=video/avc codec=27 found=h264_rkmpp
+[BD-MEDIA] codec started type=0
+[BD-MEDIA] decoded frame=0 format=23 bytes=1382400 pts=0 range=17..128
+[BD-VIDEO] publish: 30.0 fps over 120 frames, 1.0 submits per publish
+[BD-VIDEO] swap: ... drop=0 ...
+```
+
+`/proc/<loader-pid>/maps` 有 `/usr/lib/librockchip_mpp.so.0`，fd 里有 `/dev/mpp_service`（硬解在跑）。
+游戏诊断：`prepared channel=0 name=INTRO current=True failed=False` 与 `OnVideoPrepared` 出现；
+intro 61.4 s 播完（`loop=True` 会自动重播并再次 prepared）；两次 UDP `tap a` 进入大厅后
+`phase=lobby-video-play` 出现，无 `Cannot read file` / `LOBBY 播放错误`。
+
+`weston-screenshooter` 抓屏（720×960 竖拍，画面本身旋转 90°）：intro 显示人物视频帧；大厅背景
+视频在两张间隔 3 s 的截图之间明显变化（整帧平均绝对差 ≈14.7），不再是修复前的静态 poster+黑
+视频区。修复前/后的抓屏留在主机的 `build-arm64-dev/shot-*.png`（不随仓库发布）。
+
+发版 `build-miniloong-release/unityloader` 为 6,484,552 字节、已 strip，
+sha256 `6b32432cc4a56735d411bdfb8d91edb528dfd295bb85f10468451dbb37bc8c16`，已部署到
+`/mnt/sdcard/Roms/ports/FiveHearts/unityloader`（设备端 `sha256sum` 一致）。用正式
+`FiveHearts.sh` 启动后 `log.txt` 只有 SDL/EGL 原生噪声，`grep -F [BD-` 计数 0（LOG=OFF 发版）；
+diag 同样出现 `prepared channel=0 name=INTRO ... failed=False`，`/proc/<pid>/fd` 有
+`/dev/mpp_service`，maps 有 3 段 `librockchip_mpp.so.0`，`weston-screenshooter` 抓到正在播放的
+intro 视频帧。回退：用本机备份 `unityloader`（原 sha256
+`70b0b0d81a2c83a7af4f469d8b663a5cfa5d483cc1e40d3d0186dad334136d9d`）覆盖即可。
+`FiveHearts/libs`（原改名 `libs.h700-disabled`）已删除——MiniLoong 不需要 libs，删掉不影响运行。
+
+---
+
+<a id="fivehearts2-miniloong"></a>
+
+## 15. FiveHearts2 试玩版（阿西，美女室友竟然...？2）MiniLoong 安装包（2026-12-26）
+
+`C:\Users\15349\Desktop\Zip` 的 H700 / Trimui 两个 `FiveHearts2-*-Demo.zip` 是同一份试玩版
+（`com.fivehearts.offline.demo`，Unity 2022.3.62f2）。逐项比较两份 zip 的 `FiveHearts2/`
+负载后，除 `gamecontrollerdb.txt`、`unityloader`、启动脚本与 README 外，游戏代码/资源
+（`gamedata/`、`conf/FiveHearts/ContentPacks/core/`，111 段剧情 + 片头/大厅）逐字节一致。
+H700 包的 `unityloader` 就是原版 sha `70b0b0d8…`（MiniLoong 上用它会回到 FFmpeg 4.2 黑屏）。
+
+### 15.1 已安装到 MiniLoong
+
+- `/mnt/sdcard/Roms/ports/FiveHearts2/`（139 个文件，约 849 MiB，含 `gamedata`、`conf`、
+  `unity.toml`、`gamecontrollerdb.txt` 与 MiniLoong 的 `unityloader`）
+- `/mnt/sdcard/Roms/ports/阿西，美女室友竟然...？2.sh`（MiniLoong 专用启动脚本）
+- `/mnt/sdcard/Roms/ports/images/阿西，美女室友竟然...？2.png`（封面，沿用本机
+  `Roms/ports/images/<脚本同名>.png` 约定）
+- 没有 `libs/`、没有 `trimui_cedar_log.so`。
+- 启动脚本比 H700 包多了：`mount -o remount,exec /mnt/sdcard`（LoongOS 的 vfat 默认
+  noexec）、`XDG_DATA_HOME/XDG_CONFIG_HOME=$rundir/conf`、`BD_CEDAR_TRIMUI=0`。
+- 已从 `noexec` 状态实机启动验证：脚本自动 remount，游戏起来；diag 出现
+  `prepared channel=0 name=INTRO ... failed=False`，`/proc/<pid>/fd` 有 `/dev/mpp_service`，
+  maps 有 `librockchip_mpp.so.0`（3 段）；`log.txt` 无 `[BD-*]`（Release 发版）；抓屏显示
+  片头视频在播。`find ... -type f | wc -l` = 139，逐个文件大小与 zip 一致。
+- 安装后临时放在 `fftest/FiveHearts2-MiniLoong-Demo.zip` 的包已从掌机删除（SD 剩余约 4.5G）。
+
+### 15.2 MiniLoong 专用安装包
+
+`C:\Users\15349\Desktop\Zip\FiveHearts2-MiniLoong-Demo.zip`（823,057,286 字节，
+sha256 `a2bfb7e0a1cca64e1d845063b21c2a7d90920f42b0646aceaa4c726f9cc51c6c`；142 个条目、
+解压 886,797,101 字节）。布局：
+
+```
+README-部署.txt
+Roms/ports/阿西，美女室友竟然...？2.sh          (100755)
+Roms/ports/images/阿西，美女室友竟然...？2.png
+Roms/ports/FiveHearts2/unityloader              (100755, MiniLoong rkmpp release 6b32432c…)
+Roms/ports/FiveHearts2/unity.toml
+Roms/ports/FiveHearts2/gamecontrollerdb.txt
+Roms/ports/FiveHearts2/gamedata/…
+Roms/ports/FiveHearts2/conf/FiveHearts/ContentPacks/core/…
+Roms/ports/FiveHearts2/conf/il2cpp/…
+```
+
+相对 H700 包：数据原样；`unityloader` 换成 MiniLoong 的 `BD_RKMPP` Release 构建
+（sha256 `6b32432cc4a56735d411bdfb8d91edb528dfd295bb85f10468451dbb37bc8c16`）；封面路径改
+`Roms/ports/images/`；启动脚本/README 改 MiniLoong 路径；删掉 H700 的 `libs/` 和 TrimUI 的
+`trimui_cedar_log.so`。压缩方式沿用原包：`.bundle` 113 个 store，其余 deflate；带 Unix
+权限位。SHA 已追加到 `FiveHearts2-Demo-SHA256.txt`。

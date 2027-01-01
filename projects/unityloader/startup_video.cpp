@@ -254,7 +254,8 @@ bool StartupVideo::open(const char* path) {
         return false;
     }
     AVStream* stream = s->format->streams[s->stream];
-    const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+    const AVCodec* decoder =
+        bd_ffmpeg::preferred_video_decoder(stream->codecpar->codec_id);
     if (!decoder) {
         BD_LOG("SPLASH", "video decoder unavailable codec_id=%d stream=%d",
                stream->codecpar->codec_id, s->stream);
@@ -276,6 +277,9 @@ bool StartupVideo::open(const char* path) {
     // automatic frame threading accumulating a large startup delay.
     s->codec->thread_count = 2;
     s->codec->thread_type = FF_THREAD_SLICE;
+    // rkmpp rescales packet/frame PTS through pkt_timebase; this is also the
+    // timebase the pts arithmetic below already assumes.
+    s->codec->pkt_timebase = stream->time_base;
     result = avcodec_open2(s->codec, decoder, nullptr);
     if (result < 0) {
         char error[AV_ERROR_MAX_STRING_SIZE];

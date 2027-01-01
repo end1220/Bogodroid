@@ -1316,7 +1316,7 @@ ABI_ATTR AMediaCodec* AMediaCodec_createDecoderByType(const char* mime) {
     if (!bd_ffmpeg::ensure_loaded())
         return nullptr;
     AVCodecID id = codec_for_mime(mime);
-    const AVCodec* decoder = avcodec_find_decoder(id);
+    const AVCodec* decoder = bd_ffmpeg::preferred_video_decoder(id);
     BD_LOG("MEDIA", "create decoder mime=%s codec=%d found=%s",
            mime ? mime : "(null)", id, decoder ? decoder->name : "(none)");
     if (!decoder) return nullptr;

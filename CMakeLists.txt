@@ -103,6 +103,29 @@ else()
     message(STATUS "FFmpeg pkg-config not found; building against system headers if available")
 endif()
 
+# --- MiniLoong (RK3566): FFmpeg 6.1 headers + Rockchip MPP hardware H.264 ---
+# The MiniLoong firmware only ships FFmpeg 6.1 (libavcodec.so.60,
+# libavutil.so.58, libswresample.so.4, libswscale.so.7), and its libavcodec
+# carries the h264_rkmpp decoder. Compile the FFmpeg-facing translation units
+# against matching 6.1 headers from BD_FFMPEG6_INCLUDE_DIR (the directory that
+# holds libavcodec/, libavformat/, ...). Runtime libraries are still dlopen()ed.
+# The soname set and decoder choice come from LIBAVCODEC_VERSION_MAJOR in the
+# source, so builds without this option keep the FFmpeg 4.2 ABI used by the
+# other handhelds.
+option(BD_RKMPP "MiniLoong: compile the media bridge against FFmpeg 6.1 headers for Rockchip MPP H264" OFF)
+set(BD_FFMPEG6_INCLUDE_DIR "" CACHE PATH "Directory containing libavcodec/avcodec.h (FFmpeg 6.1 headers)")
+if(BD_RKMPP)
+    if(NOT EXISTS "${BD_FFMPEG6_INCLUDE_DIR}/libavcodec/avcodec.h")
+        message(FATAL_ERROR "BD_RKMPP needs -DBD_FFMPEG6_INCLUDE_DIR=<dir containing libavcodec/avcodec.h>")
+    endif()
+    set_source_files_properties(
+        thunks/ndk/media.cpp
+        thunks/ndk/ffmpeg_optional.cpp
+        projects/unityloader/startup_video.cpp
+        PROPERTIES INCLUDE_DIRECTORIES "${BD_FFMPEG6_INCLUDE_DIR}")
+    message(STATUS "BD_RKMPP on -> FFmpeg 6.1 headers from ${BD_FFMPEG6_INCLUDE_DIR}; h264_rkmpp when /dev/mpp_service exists")
+endif()
+
 # Add the libjnivm directory as a subproject
 add_subdirectory(libjnivm ${CMAKE_CURRENT_BINARY_DIR}/libjnivm_build)
 

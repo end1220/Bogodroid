@@ -10,7 +10,8 @@
     X(av_init_packet) X(av_malloc) X(av_packet_alloc) X(av_packet_free) \
     X(av_packet_unref) X(av_read_frame) X(av_rescale_q) \
     X(av_samples_get_buffer_size) X(av_seek_frame) X(av_strerror) \
-    X(avcodec_alloc_context3) X(avcodec_find_decoder) X(avcodec_flush_buffers) \
+    X(avcodec_alloc_context3) X(avcodec_find_decoder) \
+    X(avcodec_find_decoder_by_name) X(avcodec_flush_buffers) \
     X(avcodec_free_context) X(avcodec_open2) X(avcodec_parameters_alloc) \
     X(avcodec_parameters_copy) X(avcodec_parameters_free) \
     X(avcodec_parameters_to_context) X(avcodec_receive_frame) \
@@ -25,6 +26,10 @@ namespace bd_ffmpeg {
 BD_FFMPEG_SYMBOLS(BD_FFMPEG_DECLARE)
 #undef BD_FFMPEG_DECLARE
 bool ensure_loaded();
+// The decoder this build wants for `id`: h264_rkmpp on MiniLoong (RK3566)
+// when FFmpeg 6.1 and /dev/mpp_service are present, otherwise the regular
+// software decoder. Only call after ensure_loaded() succeeded.
+const AVCodec* preferred_video_decoder(AVCodecID id);
 }
 
 #ifndef BD_FFMPEG_OPTIONAL_IMPLEMENTATION
@@ -51,6 +56,7 @@ bool ensure_loaded();
 #define av_strerror bd_ffmpeg::av_strerror
 #define avcodec_alloc_context3 bd_ffmpeg::avcodec_alloc_context3
 #define avcodec_find_decoder bd_ffmpeg::avcodec_find_decoder
+#define avcodec_find_decoder_by_name bd_ffmpeg::avcodec_find_decoder_by_name
 #define avcodec_flush_buffers bd_ffmpeg::avcodec_flush_buffers
 #define avcodec_free_context bd_ffmpeg::avcodec_free_context
 #define avcodec_open2 bd_ffmpeg::avcodec_open2
